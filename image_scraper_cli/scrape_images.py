@@ -1003,6 +1003,11 @@ def _validate_range_content(value: str) -> None:
         raise ValueError("Choose 1 or 2")
 
 
+def _validate_manga_status(value: str) -> None:
+    if value not in {"1", "2"}:
+        raise ValueError("Choose 1 or 2")
+
+
 def _prompt_numbered_url_range(
     base_url: str | None,
     mode_label: str = "Number range",
@@ -1336,6 +1341,18 @@ def _resolve_inputs(
             _validate_folder_name,
             "Use one folder name without path separators or characters \\: * ? \" < > |.",
         )
+
+    if interactive and manga_category:
+        print("\nManga / manhua status:")
+        print("  1) Complete")
+        print("  2) On Going")
+        status_choice = _prompt_validated(
+            "Choose status",
+            _validate_manga_status,
+            "Enter 1 for Complete or 2 for On Going.",
+        )
+        status_suffix = "Complete" if status_choice == "1" else "On Going"
+        folder_name = f"{folder_name} ({status_suffix})"
 
     if interactive and mode in {"1", "3", "4"}:
         print("\nGroup this download?")
