@@ -40,7 +40,7 @@ Then enter a destination folder name, choose the number of concurrent downloads 
 
 Interactive mode uses a browser to find JavaScript-rendered and lazy-loaded media. It recognizes image formats supplied in URL query parameters and requests the original size for supported X media URLs when available. Scrolling stops after the page remains idle at the bottom, with a safety limit of 400 scroll steps. Invalid inputs are explained and requested again.
 
-For X profile pages, the scraper first tries to attach to Brave on `127.0.0.1:9222` so it can use your existing X login. Brave must be started with `--remote-debugging-port=9222` for this connection to work. If it cannot connect, the scraper opens a temporary visible browser instead. Sign in if needed, confirm the profile's Media tab is open, then press Enter in the terminal to begin scanning. When attached to Brave, the scraper closes only the tab it opened and leaves Brave running.
+For X profile pages, the scraper first tries to attach to Brave on `127.0.0.1:9222` so it can use your existing X login. If it cannot connect, the CLI explains how to open `brave://inspect/#remote-debugging`, enable **Allow remote debugging for this browser instance**, approve Brave's permission prompt, and check `http://127.0.0.1:9222/json/version`. Remote debugging gives the scraper access to browser data, so approve only trusted local apps. Press Enter to retry Brave; if it is still unavailable, the scraper opens a temporary visible browser. Confirm the profile's Media tab is open, then press Enter to begin scanning. When attached to Brave, the scraper closes only the tab it opened and leaves Brave running.
 
 ## Output
 

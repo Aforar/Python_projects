@@ -270,13 +270,28 @@ def _rendered_page_assets(page_url: str, timeout: float, max_scrolls: int) -> tu
                 attached_to_brave = True
                 print("Using your open Brave session for X.")
             except Exception:
-                browser = playwright.chromium.launch(headless=False)
-                page = browser.new_page(viewport={"width": 1600, "height": 1200}, device_scale_factor=1)
                 print(
-                    "Brave's remote debugging endpoint was not found on port 9222. "
-                    "Opened a temporary browser; to reuse Brave, start it with "
-                    "--remote-debugging-port=9222."
+                    "\nTo use your signed-in Brave session, open brave://inspect/#remote-debugging, "
+                    "turn on 'Allow remote debugging for this browser instance', and approve "
+                    "Brave's permission prompt. Only allow trusted local apps. Then check that "
+                    "http://127.0.0.1:9222/json/version displays JSON."
                 )
+                try:
+                    input("If you enabled Brave, press Enter to retry; otherwise press Enter to continue with a temporary browser: ")
+                except EOFError:
+                    pass
+                try:
+                    browser = playwright.chromium.connect_over_cdp("http://127.0.0.1:9222")
+                    if not browser.contexts:
+                        raise RuntimeError("Brave's remote debugging endpoint has no browser context")
+                    context = browser.contexts[0]
+                    page = context.new_page()
+                    attached_to_brave = True
+                    print("Using your open Brave session for X.")
+                except Exception:
+                    browser = playwright.chromium.launch(headless=False)
+                    page = browser.new_page(viewport={"width": 1600, "height": 1200}, device_scale_factor=1)
+                    print("Brave was not available on port 9222; using a temporary browser.")
         else:
             browser = playwright.chromium.launch(headless=True)
             page = browser.new_page(viewport={"width": 1600, "height": 1200}, device_scale_factor=1)
