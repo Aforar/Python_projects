@@ -984,10 +984,11 @@ def _prompt_output_location(default: str | None = None) -> str:
 def _resolve_inputs(
     args: argparse.Namespace,
     on_page_ready=None,
-) -> tuple[list[str], set[str], str, Path, int, int, bool, str | None, str | None, list[str] | None]:
+) -> tuple[list[str], set[str], str, Path, int, int, bool, str | None, str | None, list[str] | None, str | None]:
     interactive = args.url is None
     is_range_mode = False
     url_folder_names = None
+    url_group_name = None
     if args.url:
         raw_urls = args.url
     else:
@@ -1046,6 +1047,28 @@ def _resolve_inputs(
                     used_names.add(name.casefold())
                     url_folder_names.append(name)
                     break
+            _refresh_interactive_screen(
+                "URL mode: Multiple URLs",
+                *[
+                    f"URL {index}: {url} -> {url_folder_names[index - 1]}"
+                    for index, url in enumerate(raw_urls, start=1)
+                ],
+                "Group these URL folders?",
+            )
+            print("  1) Yes, put them inside a group folder")
+            print("  2) No, keep them directly in the output folder")
+            group_choice = _prompt_validated(
+                "Choose an option",
+                _validate_range_content,
+                "Enter 1 to create a group folder or 2 to skip grouping.",
+                "2",
+            )
+            if group_choice == "1":
+                url_group_name = _prompt_validated(
+                    "Group folder name",
+                    _validate_folder_name,
+                    "Enter one valid folder name without Windows-invalid characters.",
+                )
         else:
             is_range_mode = True
             raw_urls, _ = _prompt_numbered_url_range(args.base_url)
@@ -1171,6 +1194,7 @@ def _resolve_inputs(
     return (
         page_urls, selected_media, folder_name, output_root, max_scrolls, workers,
         interactive, manga_category, range_category, url_folder_names,
+        url_group_name,
     )
 
 
@@ -1247,12 +1271,34 @@ def _run_main() -> int:
         (
             page_urls, selected_media, folder_name, output_root, max_scrolls, workers,
             interactive, manga_category, range_category, url_folder_names,
+            url_group_name,
         ) = _resolve_inputs(
             args, preview_scan if args.url is None else None
         )
         render = args.render if args.render is not None else interactive
         if url_folder_names:
-            main_folder = output_root
+            main_folder = output_root / url_group_name if url_group_name else output_root
+            while url_group_name and main_folder.exists() and interactive:
+                _refresh_interactive_screen(
+                    "The selected group folder already exists:",
+                    str(main_folder),
+                    "Updating preserves existing files and adds the URL folders inside it.",
+                )
+                print("  1) Update this group")
+                print("  2) Choose a different group name")
+                group_existing_choice = _prompt_validated(
+                    "Choose an option",
+                    _validate_range_content,
+                    "Enter 1 to update this group or 2 to choose another group name.",
+                )
+                if group_existing_choice == "1":
+                    break
+                url_group_name = _prompt_validated(
+                    "New group folder name",
+                    _validate_folder_name,
+                    "Enter one valid folder name without Windows-invalid characters.",
+                )
+                main_folder = output_root / url_group_name
         elif range_category == "Chapter PDFs":
             main_folder = output_root / range_category / folder_name
         elif range_category:
@@ -1294,6 +1340,8 @@ def _run_main() -> int:
 
         print(f"\nSelected media: {', '.join(sorted(selected_media))}")
         if url_folder_names:
+            if url_group_name:
+                print(f"Group folder: {url_group_name}")
             for index, name in enumerate(url_folder_names, start=1):
                 print(f"URL {index} folder: {name}")
         elif range_category == "Chapter PDFs":
