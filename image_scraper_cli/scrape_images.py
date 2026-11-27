@@ -987,6 +987,7 @@ def _resolve_inputs(
 ) -> tuple[list[str], set[str], str, Path, int, int, bool, str | None, str | None, list[str] | None]:
     interactive = args.url is None
     is_range_mode = False
+    url_folder_names = None
     if args.url:
         raw_urls = args.url
     else:
@@ -1007,44 +1008,52 @@ def _resolve_inputs(
                 "Enter a full http:// or https:// URL, or a relative path such as /gallery.",
             )]
         elif mode == "2":
-            raw_urls = [_prompt_validated(
-                "URL 1",
-                _validate_page_input,
-                "Enter a full http:// or https:// URL, or a relative path such as /gallery.",
-            )]
+            raw_urls = []
+            url_folder_names = []
+            used_names: set[str] = set()
             while True:
-                value = input(f"URL {len(raw_urls) + 1} (press Enter to finish): ").strip()
-                if not value:
+                if raw_urls:
+                    value = input(
+                        f"URL {len(raw_urls) + 1} (press Enter to finish): "
+                    ).strip()
+                    if not value:
+                        break
+                    try:
+                        _validate_page_input(value)
+                    except ValueError:
+                        print(
+                            "Enter a full http:// or https:// URL, or a relative path "
+                            "such as /gallery. Try again."
+                        )
+                        continue
+                else:
+                    value = _prompt_validated(
+                        "URL 1",
+                        _validate_page_input,
+                        "Enter a full http:// or https:// URL, or a relative path such as /gallery.",
+                    )
+                raw_urls.append(value)
+                url_index = len(raw_urls)
+                while True:
+                    name = _prompt_validated(
+                        f"Folder name for URL {url_index} ({value})",
+                        _validate_folder_name,
+                        "Enter one valid folder name without Windows-invalid characters.",
+                    )
+                    if name.casefold() in used_names:
+                        print("Each URL needs a different folder name. Try again.")
+                        continue
+                    used_names.add(name.casefold())
+                    url_folder_names.append(name)
                     break
-                try:
-                    _validate_page_input(value)
-                    raw_urls.append(value)
-                except ValueError:
-                    print("Enter a full http:// or https:// URL, or a relative path such as /gallery. Try again.")
         else:
             is_range_mode = True
             raw_urls, _ = _prompt_numbered_url_range(args.base_url)
 
-    url_folder_names = None
     manga_category = None
     range_category = None
     folder_name = None
-    if interactive and mode == "2":
-        url_folder_names = []
-        used_names: set[str] = set()
-        for index, url in enumerate(raw_urls, start=1):
-            while True:
-                name = _prompt_validated(
-                    f"Folder name for URL {index} ({url})",
-                    _validate_folder_name,
-                    "Enter one valid folder name without Windows-invalid characters.",
-                )
-                if name.casefold() in used_names:
-                    print("Each URL needs a different folder name. Try again.")
-                    continue
-                used_names.add(name.casefold())
-                url_folder_names.append(name)
-                break
+    if url_folder_names:
         folder_name = url_folder_names[0] if url_folder_names else None
     if interactive and is_range_mode:
         _refresh_interactive_screen(

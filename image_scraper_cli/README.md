@@ -31,7 +31,7 @@ python scrape_images.py
 Choose a URL mode:
 
 1. **One URL** — enter a page URL or a relative path.
-2. **Multiple URLs** — enter each URL on its own line, then press Enter on an empty prompt. The CLI then asks for a unique folder name for each URL and saves each page's downloads separately.
+2. **Multiple URLs** — enter a URL, then enter its unique folder name. Repeat for each URL; press Enter at the next URL prompt to finish. Each page's downloads are saved separately.
 3. **URL number range** — enter the first and last URLs. They must use the same website and URL pattern, with the changing number at the end of the path. The range includes both endpoints. For example, `/g/12345/1/` through `/g/12345/20/` selects 20 pages.
 
 For a number range, choose **Chapter pages** to save the page images as one PDF per URL, or **Random images** to save media normally. For other modes, choose images, GIFs, videos, or a combination such as `1,3`.
