@@ -40,6 +40,8 @@ Then enter a destination folder name, choose the number of concurrent downloads 
 
 Interactive mode uses a browser to find JavaScript-rendered and lazy-loaded media. It recognizes image formats supplied in URL query parameters and requests the original size for supported X media URLs when available. Scrolling stops after the page remains idle at the bottom, with a safety limit of 400 scroll steps. Invalid inputs are explained and requested again.
 
+For X profile pages, the scraper opens a temporary visible browser so you can sign in if needed and confirm that the profile's Media tab is open. Press Enter in the terminal to begin scanning. The browser session is not saved and closes when the scan finishes.
+
 ## Output
 
 Number-range chapter PDFs are saved under:

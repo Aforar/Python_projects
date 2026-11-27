@@ -256,8 +256,10 @@ def _rendered_page_assets(page_url: str, timeout: float, max_scrolls: int) -> tu
         ) from error
 
     timeout_ms = int(timeout * 1000)
+    host = (urlparse(page_url).hostname or "").lower()
+    is_x_page = host in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
+        browser = playwright.chromium.launch(headless=not is_x_page)
         page = browser.new_page(viewport={"width": 1600, "height": 1200}, device_scale_factor=1)
         page.set_default_timeout(timeout_ms)
         try:
@@ -266,6 +268,25 @@ def _rendered_page_assets(page_url: str, timeout: float, max_scrolls: int) -> tu
                 page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 8000))
             except PlaywrightTimeoutError:
                 pass
+
+            if is_x_page:
+                print(
+                    "\nX is open in a temporary browser. Sign in if needed, and make sure "
+                    "the profile's Media tab is visible."
+                )
+                try:
+                    input("Press Enter here to scan. This browser session is not saved: ")
+                except EOFError:
+                    print("No terminal input is available; continuing without signing in.")
+                if page.url.rstrip("/") != page_url.rstrip("/"):
+                    page.goto(page_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                else:
+                    page.reload(wait_until="domcontentloaded", timeout=timeout_ms)
+                page.wait_for_timeout(1500)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 5000))
+                except PlaywrightTimeoutError:
+                    pass
 
             # Walk through the whole feed and collect links at every position.
             # Some galleries append items gradually or virtualize older cards,
