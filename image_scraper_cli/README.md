@@ -38,7 +38,7 @@ For a number range, choose **Chapter pages** to save the page images as one PDF 
 
 Then enter a destination folder name, choose the number of concurrent downloads (default: 30), and select the output location. The default is `Pictures\Output-Scrapping` under your Windows user profile. Enter `B` at the output prompt to open a folder picker.
 
-Interactive mode uses a browser to find JavaScript-rendered and lazy-loaded media. Scrolling stops after the page remains idle at the bottom, with a safety limit of 400 scroll steps. Invalid inputs are explained and requested again.
+Interactive mode uses a browser to find JavaScript-rendered and lazy-loaded media. It recognizes image formats supplied in URL query parameters and requests the original size for supported X media URLs when available. Scrolling stops after the page remains idle at the bottom, with a safety limit of 400 scroll steps. Invalid inputs are explained and requested again.
 
 ## Output
 

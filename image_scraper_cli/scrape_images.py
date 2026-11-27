@@ -16,7 +16,7 @@ from email.message import Message
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import unquote, urldefrag, urljoin, urlparse
+from urllib.parse import parse_qsl, unquote, urldefrag, urlencode, urljoin, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
 USER_AGENT = "ImageScraperCLI/1.0 (+https://www.python.org/)"
@@ -113,12 +113,24 @@ def _parse_srcset(value: str) -> list[str]:
 
 
 def _looks_like_image(value: str) -> bool:
-    path = urlparse(value).path.lower()
-    return Path(path).suffix in IMAGE_EXTENSIONS
+    parsed = urlparse(value)
+    path_extension = Path(parsed.path.lower()).suffix
+    query_format = next(
+        (item.lower() for key, item in parse_qsl(parsed.query) if key.lower() == "format"),
+        "",
+    )
+    if query_format and not query_format.startswith("."):
+        query_format = f".{query_format}"
+    return path_extension in IMAGE_EXTENSIONS or query_format in IMAGE_EXTENSIONS
 
 
 def _looks_like_gif(value: str) -> bool:
-    return Path(urlparse(value).path.lower()).suffix == ".gif"
+    parsed = urlparse(value)
+    query_format = next(
+        (item.lower() for key, item in parse_qsl(parsed.query) if key.lower() == "format"),
+        "",
+    )
+    return Path(parsed.path.lower()).suffix == ".gif" or query_format == "gif"
 
 
 def _looks_like_video(value: str) -> bool:
@@ -216,7 +228,15 @@ def _filename_for(url: str, content_type: str, disposition: str | None) -> str:
 
     extension = Path(name).suffix.lower()
     if extension not in IMAGE_EXTENSIONS:
-        guessed = mimetypes.guess_extension(content_type) or ".img"
+        query_format = next(
+            (item.lower() for key, item in parse_qsl(urlparse(url).query) if key.lower() == "format"),
+            "",
+        )
+        guessed = (
+            f".{query_format.lstrip('.')}"
+            if f".{query_format.lstrip('.')}" in IMAGE_EXTENSIONS
+            else mimetypes.guess_extension(content_type) or ".img"
+        )
         if guessed == ".jpe":
             guessed = ".jpg"
         name = f"{Path(name).stem or 'image'}{guessed}"
@@ -377,6 +397,17 @@ def _absolute_urls(page_url: str, raw_urls: list[str]) -> list[str]:
         parsed = urlparse(absolute)
         if parsed.scheme not in {"http", "https"} or absolute in seen:
             continue
+        if (
+            parsed.hostname
+            and parsed.hostname.lower() == "pbs.twimg.com"
+            and parsed.path.startswith("/media/")
+        ):
+            query_items = parse_qsl(parsed.query, keep_blank_values=True)
+            query_items = [
+                (key, "orig" if key.lower() == "name" and value.lower() in {"small", "medium", "large", "medium_large"} else value)
+                for key, value in query_items
+            ]
+            absolute = urlunparse(parsed._replace(query=urlencode(query_items)))
         seen.add(absolute)
         unique_urls.append(absolute)
     return unique_urls
