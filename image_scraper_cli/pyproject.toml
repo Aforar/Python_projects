@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "image-scraper-cli"
+version = "1.0.0"
+description = "A small CLI for downloading images referenced by a web page"
+requires-python = ">=3.10"
+dependencies = ["Pillow>=9.2", "pypdf>=4.0"]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.45"]
+
+[project.scripts]
+image-scraper = "scrape_images:main"
+
+[tool.setuptools]
+py-modules = ["scrape_images"]
