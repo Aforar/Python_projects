@@ -6,6 +6,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -345,6 +346,7 @@ def _rendered_page_assets(page_url: str, timeout: float, max_scrolls: int) -> tu
             found_videos: list[str] = []
             seen_videos: set[str] = set()
             idle_at_bottom = 0
+            scan_started = time.monotonic()
             for step in range(max_scrolls):
                 current = page.evaluate("""() => {
               const found = [];
@@ -430,7 +432,21 @@ def _rendered_page_assets(page_url: str, timeout: float, max_scrolls: int) -> tu
                 page.evaluate("window.scrollBy(0, Math.max(window.innerHeight * 0.8, 700))")
                 page.wait_for_timeout(600)
                 if (step + 1) % 20 == 0:
-                    print(f"  Scanned {step + 1} scroll steps; found {len(found)} candidate URL(s)...")
+                    elapsed = time.monotonic() - scan_started
+                    scroll_distance = max(current["viewport"] * 0.8, 700)
+                    remaining_pixels = max(
+                        0, current["height"] - (current["y"] + current["viewport"])
+                    )
+                    content_steps = math.ceil(remaining_pixels / scroll_distance)
+                    idle_steps = max(0, 10 - idle_at_bottom)
+                    remaining_steps = min(
+                        max_scrolls - (step + 1), content_steps + idle_steps
+                    )
+                    eta = elapsed / (step + 1) * remaining_steps
+                    print(
+                        f"  Scanned {step + 1} scroll steps; found {len(found)} candidate URL(s); "
+                        f"estimated page time left: {_format_duration(eta)}."
+                    )
 
             # Capture the final viewport after the last scroll/load event.
             final_urls = page.evaluate("""() => Array.from(document.querySelectorAll('img'))
@@ -447,7 +463,10 @@ def _rendered_page_assets(page_url: str, timeout: float, max_scrolls: int) -> tu
                 if value not in seen_videos:
                     seen_videos.add(value)
                     found_videos.append(value)
-            print(f"  Finished scanning after at most {min(step + 1, max_scrolls)} scroll steps.")
+            print(
+                f"  Finished scanning after at most {min(step + 1, max_scrolls)} scroll steps; "
+                f"page time left: {_format_duration(0)}."
+            )
             return found, found_videos
         finally:
             if attached_to_brave:
@@ -1318,6 +1337,23 @@ def _resolve_inputs(
             "Use one folder name without path separators or characters \\: * ? \" < > |.",
         )
 
+    if interactive and mode in {"1", "3", "4"}:
+        print("\nGroup this download?")
+        print("  1) Yes, put it inside a group folder")
+        print("  2) No")
+        group_choice = _prompt_validated(
+            "Choose an option",
+            _validate_range_content,
+            "Enter 1 to create a group folder or 2 to skip grouping.",
+            "2",
+        )
+        if group_choice == "1":
+            url_group_name = _prompt_validated(
+                "Group folder name",
+                _validate_folder_name,
+                "Enter one valid folder name without Windows-invalid characters.",
+            )
+
     # Scanning stops automatically after the page stays idle at the bottom;
     # keep a high safety ceiling without asking the user to set it.
     max_scrolls = 400
@@ -1444,12 +1480,13 @@ def _run_main() -> int:
                     "Enter one valid folder name without Windows-invalid characters.",
                 )
                 main_folder = output_root / url_group_name
-        elif range_category == "Chapter PDFs":
-            main_folder = output_root / range_category / folder_name
-        elif range_category:
-            main_folder = output_root / range_category / folder_name
         else:
-            main_folder = output_root / folder_name
+            folder_parent = output_root / range_category if range_category else output_root
+            main_folder = (
+                folder_parent / url_group_name / folder_name
+                if url_group_name
+                else folder_parent / folder_name
+            )
         try:
             log_path = _append_url_log(output_root, page_urls)
             print(f"URL log updated: {log_path}")
@@ -1457,6 +1494,7 @@ def _run_main() -> int:
             print(f"Could not update URL log: {error}")
         image_jobs: list[tuple[str, str, Path]] = []
         chapter_folders: list[Path] = []
+        scan_started = time.monotonic()
         for index, page_url in enumerate(page_urls, start=1):
             if index in preview and (max_scrolls == 400 or not render):
                 found_urls, video_urls = preview[index]
@@ -1485,9 +1523,15 @@ def _run_main() -> int:
                 image_jobs.extend((video_url, page_url, destination) for video_url in video_urls)
             print(
                 f"URL {index}: found {len(image_urls)} image(s), {len(gif_urls)} GIF(s), "
-                f"and {len(video_urls)} video(s)."
+                f"and {len(video_urls)} video(s). "
+                f"Estimated time left for other URLs: "
+                f"{_format_duration((time.monotonic() - scan_started) / index * (len(page_urls) - index))}."
             )
 
+        print(
+            f"\nFinished scanning all {len(page_urls)} URL(s); "
+            f"scan time left: {_format_duration(0)}."
+        )
         print(f"\nSelected media: {', '.join(sorted(selected_media))}")
         if url_folder_names:
             if url_group_name:
@@ -1495,11 +1539,14 @@ def _run_main() -> int:
             for index, name in enumerate(url_folder_names, start=1):
                 print(f"URL {index} folder: {name}")
         elif range_category == "Chapter PDFs":
-            print(f"Folder name: Chapter PDFs\\{folder_name}")
+            suffix = f"\\{url_group_name}" if url_group_name else ""
+            print(f"Folder name: Chapter PDFs{suffix}\\{folder_name}")
         elif range_category:
-            print(f"Folder name: {range_category}\\{folder_name}")
+            suffix = f"\\{url_group_name}" if url_group_name else ""
+            print(f"Folder name: {range_category}{suffix}\\{folder_name}")
         else:
-            print(f"Folder name: {folder_name}")
+            prefix = f"{url_group_name}\\" if url_group_name else ""
+            print(f"Folder name: {prefix}{folder_name}")
         print(f"Output path: {main_folder}\n")
         saved, skipped, failed = download_images(image_jobs, args.timeout, workers)
         if manga_category:
