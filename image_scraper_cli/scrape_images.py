@@ -1458,8 +1458,25 @@ def _run_main() -> int:
 
 
 def main() -> int:
+    interactive_run = not any(
+        argument == "--url" or argument.startswith("--url=")
+        for argument in sys.argv[1:]
+    )
     try:
-        return _run_main()
+        while True:
+            result = _run_main()
+            if result != 0 or not interactive_run:
+                return result
+
+            while True:
+                choice = input(
+                    "\nPress 1 to return to URL mode, or press Enter to close the program: "
+                ).strip()
+                if not choice:
+                    return 0
+                if choice == "1":
+                    break
+                print("Choose 1 to return to URL mode, or press Enter to close.")
     except KeyboardInterrupt:
         print("\nCancelled by user. The scraper stopped without an error.")
         return 130
