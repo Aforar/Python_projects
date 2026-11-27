@@ -975,8 +975,8 @@ def _validate_worker_count(value: str) -> None:
 
 
 def _validate_url_mode(value: str) -> None:
-    if value not in {"1", "2", "3", "4"}:
-        raise ValueError("Choose 1, 2, 3, or 4")
+    if value not in {"0", "1", "2", "3", "4"}:
+        raise ValueError("Choose 0, 1, 2, 3, or 4")
 
 
 def _validate_range_content(value: str) -> None:
@@ -1113,12 +1113,15 @@ def _resolve_inputs(
         print("  2) Multiple URLs")
         print("  3) URL number range")
         print("  4) Multiple number ranges")
+        print("  0) Exit")
         mode = _prompt_validated(
             "Choose URL mode",
             _validate_url_mode,
-            "Enter 1, 2, 3, or 4.",
+            "Enter 0, 1, 2, 3, or 4.",
             "1",
         )
+        if mode == "0":
+            raise SystemExit(0)
         if mode == "1":
             raw_urls = [_prompt_validated(
                 "URL",
@@ -1525,16 +1528,6 @@ def main() -> int:
             result = _run_main()
             if result != 0 or not interactive_run:
                 return result
-
-            while True:
-                choice = input(
-                    "\nPress 1 to return to URL mode, or press Enter to close the program: "
-                ).strip()
-                if not choice:
-                    return 0
-                if choice == "1":
-                    break
-                print("Choose 1 to return to URL mode, or press Enter to close.")
     except KeyboardInterrupt:
         print("\nCancelled by user. The scraper stopped without an error.")
         return 130
