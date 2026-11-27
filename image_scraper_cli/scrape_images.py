@@ -160,35 +160,50 @@ def _resolve_page_url(value: str, base_url: str | None = None) -> str:
 def _expand_url_range(start_url: str, end_url: str) -> list[str]:
     start = urlparse(start_url)
     end = urlparse(end_url)
-    if (start.scheme, start.netloc, start.query, start.fragment) != (
-        end.scheme, end.netloc, end.query, end.fragment
-    ):
-        raise ValueError("Range URLs must use the same site, query, and fragment")
+    if (start.scheme, start.netloc) != (end.scheme, end.netloc):
+        raise ValueError("Range URLs must use the same scheme and website")
 
-    start_match = re.search(r"(\d+)(/?$)", start.path)
-    end_match = re.search(r"(\d+)(/?$)", end.path)
-    if not start_match or not end_match:
-        raise ValueError("Both range URLs must end with a number, such as /page/1/ and /page/20/")
-    start_prefix = start.path[:start_match.start(1)]
-    end_prefix = end.path[:end_match.start(1)]
-    start_suffix = start.path[start_match.end(1):]
-    end_suffix = end.path[end_match.end(1):]
-    if start_prefix != end_prefix or start_suffix != end_suffix:
-        raise ValueError("Range URLs must have the same path except for the final number")
+    start_tail = urlunparse(("", "", start.path, start.params, start.query, start.fragment))
+    end_tail = urlunparse(("", "", end.path, end.params, end.query, end.fragment))
+    start_matches = list(re.finditer(r"\d+", start_tail))
+    end_matches = list(re.finditer(r"\d+", end_tail))
+    matching_slots = []
+    for start_match in start_matches:
+        start_prefix = start_tail[:start_match.start()]
+        start_suffix = start_tail[start_match.end():]
+        for end_match in end_matches:
+            if start_prefix == end_tail[:end_match.start()] and start_suffix == end_tail[end_match.end():]:
+                matching_slots.append((start_match, end_match, start_prefix, start_suffix))
+    changing_slots = [slot for slot in matching_slots if slot[0].group() != slot[1].group()]
+    if len(changing_slots) == 1:
+        start_match, end_match, start_prefix, start_suffix = changing_slots[0]
+    elif not changing_slots and matching_slots:
+        start_match, end_match, start_prefix, start_suffix = matching_slots[-1]
+    elif not matching_slots:
+        raise ValueError("Range URLs must share a pattern with one changing number; suffixes are allowed")
+    else:
+        raise ValueError("Range URLs contain more than one possible changing number")
 
-    first = int(start_match.group(1))
-    last = int(end_match.group(1))
+    first = int(start_match.group())
+    last = int(end_match.group())
     if last < first:
         raise ValueError("The ending number must be greater than or equal to the starting number")
     if last - first > 9999:
         raise ValueError("A URL range cannot contain more than 10,000 pages")
 
-    start_digits = start_match.group(1)
-    width = len(start_digits) if len(start_digits) == len(end_match.group(1)) and start_digits.startswith("0") else 0
-    return [
-        start._replace(path=f"{start_prefix}{str(number).zfill(width)}{start_suffix}").geturl()
-        for number in range(first, last + 1)
-    ]
+    start_digits = start_match.group()
+    end_digits = end_match.group()
+    width = len(start_digits) if len(start_digits) == len(end_digits) and start_digits.startswith("0") else 0
+    urls = []
+    for number in range(first, last + 1):
+        expanded_tail = urlparse(f"{start_prefix}{str(number).zfill(width)}{start_suffix}")
+        urls.append(start._replace(
+            path=expanded_tail.path,
+            params=expanded_tail.params,
+            query=expanded_tail.query,
+            fragment=expanded_tail.fragment,
+        ).geturl())
+    return urls
 
 
 def _fetch(url: str, timeout: float, referer: str | None = None) -> tuple[bytes, str, str | None]:
@@ -960,8 +975,8 @@ def _validate_worker_count(value: str) -> None:
 
 
 def _validate_url_mode(value: str) -> None:
-    if value not in {"1", "2", "3"}:
-        raise ValueError("Choose 1, 2, or 3")
+    if value not in {"1", "2", "3", "4"}:
+        raise ValueError("Choose 1, 2, 3, or 4")
 
 
 def _validate_range_content(value: str) -> None:
@@ -969,24 +984,27 @@ def _validate_range_content(value: str) -> None:
         raise ValueError("Choose 1 or 2")
 
 
-def _prompt_numbered_url_range(base_url: str | None) -> tuple[list[str], str | None]:
+def _prompt_numbered_url_range(
+    base_url: str | None,
+    mode_label: str = "Number range",
+) -> tuple[list[str], str | None]:
     range_error = None
     while True:
-        context = ["URL mode: Number range"]
+        context = [f"URL mode: {mode_label}"]
         if range_error:
             context.append(range_error)
             range_error = None
         _refresh_interactive_screen(*context)
         start_raw = _prompt_validated(
-            "First URL (must end with a number)",
+            "First URL (must contain the range number)",
             _validate_page_input,
-            "Enter a full URL or relative path ending with a number, such as /gallery/1/.",
+            "Enter a full URL or relative path containing a number, such as /gallery/1/ or /chapter-6-view.",
         )
-        _refresh_interactive_screen("URL mode: Number range", f"First URL: {start_raw}")
+        _refresh_interactive_screen(f"URL mode: {mode_label}", f"First URL: {start_raw}")
         end_raw = _prompt_validated(
-            "Last URL (same pattern, ending with a number)",
+            "Last URL (same pattern, with the ending number)",
             _validate_page_input,
-            "Enter a full URL or relative path ending with a number, such as /gallery/204/.",
+            "Enter a matching URL with one number changed; keep any prefix or suffix the same.",
         )
         selected_base = base_url
         if not selected_base and (
@@ -1085,10 +1103,11 @@ def _resolve_inputs(
         print("  1) One URL")
         print("  2) Multiple URLs")
         print("  3) URL number range")
+        print("  4) Multiple number ranges")
         mode = _prompt_validated(
             "Choose URL mode",
             _validate_url_mode,
-            "Enter 1, 2, or 3.",
+            "Enter 1, 2, 3, or 4.",
             "1",
         )
         if mode == "1":
@@ -1158,9 +1177,34 @@ def _resolve_inputs(
                     _validate_folder_name,
                     "Enter one valid folder name without Windows-invalid characters.",
                 )
-        else:
+        elif mode == "3":
             is_range_mode = True
             raw_urls, _ = _prompt_numbered_url_range(args.base_url)
+        else:
+            is_range_mode = True
+            raw_urls = []
+            selected_base = args.base_url
+            range_count = 0
+            while True:
+                range_count += 1
+                range_urls, selected_base = _prompt_numbered_url_range(
+                    selected_base,
+                    f"Multiple number ranges - range {range_count}",
+                )
+                raw_urls.extend(range_urls)
+                print(f"Range {range_count}: added {len(range_urls)} URL(s).")
+                print("\nAdd another range?")
+                print("  1) Yes")
+                print("  2) No, continue")
+                add_another = _prompt_validated(
+                    "Choose an option",
+                    _validate_range_content,
+                    "Enter 1 to add another range or 2 to continue.",
+                    "2",
+                )
+                if add_another == "2":
+                    break
+            raw_urls = list(dict.fromkeys(raw_urls))
 
     manga_category = None
     range_category = None
@@ -1169,9 +1213,9 @@ def _resolve_inputs(
         folder_name = url_folder_names[0] if url_folder_names else None
     if interactive and is_range_mode:
         _refresh_interactive_screen(
-            "URL mode: Number range",
-            f"First URL: {raw_urls[0]}",
-            f"Last URL: {raw_urls[-1]}",
+            "URL mode: Multiple number ranges" if mode == "4" else "URL mode: Number range",
+            f"Combined ranges: {len(raw_urls)} URL(s)" if mode == "4" else f"First URL: {raw_urls[0]}",
+            *([] if mode == "4" else [f"Last URL: {raw_urls[-1]}"]),
         )
         print("\nWhat are these URLs for?")
         print("  1) Chapter pages (convert each URL to PDF)")
@@ -1185,7 +1229,7 @@ def _resolve_inputs(
             manga_category = "Chapter PDFs"
             range_category = "Chapter PDFs"
             _refresh_interactive_screen(
-                "URL mode: Number range",
+                "URL mode: Multiple number ranges" if mode == "4" else "URL mode: Number range",
                 f"Chapter range: {len(raw_urls)} URL(s)",
                 "Content type: Chapter pages",
                 "Folder name:",
@@ -1196,7 +1240,7 @@ def _resolve_inputs(
                 "Use one folder name without path separators or characters \\: * ? \" < > |.",
             )
             _refresh_interactive_screen(
-                "URL mode: Number range",
+                "URL mode: Multiple number ranges" if mode == "4" else "URL mode: Number range",
                 f"Chapter range: {len(raw_urls)} URL(s)",
                 "Content type: Chapter pages",
                 f"Folder: Chapter PDFs\\{folder_name}",

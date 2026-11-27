@@ -32,7 +32,8 @@ Choose a URL mode:
 
 1. **One URL** — enter a page URL or a relative path.
 2. **Multiple URLs** — enter a URL, then enter its unique folder name. Repeat for each URL; press Enter at the next URL prompt to finish. Optionally choose a group folder to contain all the named URL folders.
-3. **URL number range** — enter the first and last URLs. They must use the same website and URL pattern, with the changing number at the end of the path. The range includes both endpoints. For example, `/g/12345/1/` through `/g/12345/20/` selects 20 pages.
+3. **URL number range** — enter the first and last URLs. They must use the same website and URL pattern, with one changing number. Prefixes and suffixes are preserved. For example, `/g/12345/1/` through `/g/12345/20/` or `/chapter-6-view` through `/chapter-10-view` expands every URL, including both endpoints.
+4. **Multiple number ranges** — enter start and end URLs for each range, then choose whether to add another pair. All expanded URLs are downloaded into the same folder name you enter.
 
 For a number range, choose **Chapter pages** to save the page images as one PDF per URL, or **Random images** to save media normally. For other modes, choose images, GIFs, videos, or a combination such as `1,3`.
 
