@@ -1528,6 +1528,7 @@ def main() -> int:
             result = _run_main()
             if result != 0 or not interactive_run:
                 return result
+            input("\nPress Enter to return to URL mode: ")
     except KeyboardInterrupt:
         print("\nCancelled by user. The scraper stopped without an error.")
         return 130
