@@ -984,7 +984,7 @@ def _prompt_output_location(default: str | None = None) -> str:
 def _resolve_inputs(
     args: argparse.Namespace,
     on_page_ready=None,
-) -> tuple[list[str], set[str], str, Path, int, int, bool, str | None, str | None]:
+) -> tuple[list[str], set[str], str, Path, int, int, bool, str | None, str | None, list[str] | None]:
     interactive = args.url is None
     is_range_mode = False
     if args.url:
@@ -1025,9 +1025,27 @@ def _resolve_inputs(
             is_range_mode = True
             raw_urls, _ = _prompt_numbered_url_range(args.base_url)
 
+    url_folder_names = None
     manga_category = None
     range_category = None
     folder_name = None
+    if interactive and mode == "2":
+        url_folder_names = []
+        used_names: set[str] = set()
+        for index, url in enumerate(raw_urls, start=1):
+            while True:
+                name = _prompt_validated(
+                    f"Folder name for URL {index} ({url})",
+                    _validate_folder_name,
+                    "Enter one valid folder name without Windows-invalid characters.",
+                )
+                if name.casefold() in used_names:
+                    print("Each URL needs a different folder name. Try again.")
+                    continue
+                used_names.add(name.casefold())
+                url_folder_names.append(name)
+                break
+        folder_name = url_folder_names[0] if url_folder_names else None
     if interactive and is_range_mode:
         _refresh_interactive_screen(
             "URL mode: Number range",
@@ -1143,7 +1161,7 @@ def _resolve_inputs(
     output_root = Path(output_text).expanduser().resolve()
     return (
         page_urls, selected_media, folder_name, output_root, max_scrolls, workers,
-        interactive, manga_category, range_category,
+        interactive, manga_category, range_category, url_folder_names,
     )
 
 
@@ -1219,12 +1237,14 @@ def _run_main() -> int:
 
         (
             page_urls, selected_media, folder_name, output_root, max_scrolls, workers,
-            interactive, manga_category, range_category,
+            interactive, manga_category, range_category, url_folder_names,
         ) = _resolve_inputs(
             args, preview_scan if args.url is None else None
         )
         render = args.render if args.render is not None else interactive
-        if range_category == "Chapter PDFs":
+        if url_folder_names:
+            main_folder = output_root
+        elif range_category == "Chapter PDFs":
             main_folder = output_root / range_category / folder_name
         elif range_category:
             main_folder = output_root / range_category / folder_name
@@ -1241,7 +1261,9 @@ def _run_main() -> int:
                 found_urls = found_urls[:args.max_images]
             video_url_set = set(video_urls)
             found_urls = [url for url in found_urls if url not in video_url_set and not _looks_like_video(url)]
-            if manga_category:
+            if url_folder_names:
+                destination = main_folder / url_folder_names[index - 1]
+            elif manga_category:
                 destination = main_folder / _page_output_folder(page_url, index)
                 chapter_folders.append(destination)
             elif len(page_urls) > 1:
@@ -1262,7 +1284,10 @@ def _run_main() -> int:
             )
 
         print(f"\nSelected media: {', '.join(sorted(selected_media))}")
-        if range_category == "Chapter PDFs":
+        if url_folder_names:
+            for index, name in enumerate(url_folder_names, start=1):
+                print(f"URL {index} folder: {name}")
+        elif range_category == "Chapter PDFs":
             print(f"Folder name: Chapter PDFs\\{folder_name}")
         elif range_category:
             print(f"Folder name: {range_category}\\{folder_name}")
@@ -1277,7 +1302,12 @@ def _run_main() -> int:
         return 1
 
     print(f"\nFinished. Downloaded {saved} file(s); skipped {skipped} duplicate/existing file(s); failed {failed}.")
-    print(f"Folder: {main_folder}")
+    if url_folder_names:
+        print("Folders:")
+        for name in url_folder_names:
+            print(f"  {main_folder / name}")
+    else:
+        print(f"Folder: {main_folder}")
     return 0
 
 
