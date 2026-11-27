@@ -59,6 +59,8 @@ OUTPUT\Random Images\<folder-name>
 
 Other URL modes save media under the selected folder in the output location. Existing files are preserved, already-downloaded media is skipped, and filename collisions receive a numeric suffix. PDFs retain source image dimensions and use high-quality encoding; source images are removed after successful conversion.
 
+The output location also contains `log.txt`. Each run appends the resolved page URLs, one per line, in selection order; an optional standalone image URL is appended after them. Number ranges are recorded in ascending order, and multiple ranges stay in the order entered. Reused URLs are recorded again for each run.
+
 ## Command-line use
 
 Download from one page without interactive prompts:

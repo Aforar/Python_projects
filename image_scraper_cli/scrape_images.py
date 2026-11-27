@@ -1088,6 +1088,15 @@ def _prompt_output_location(default: str | None = None) -> str:
             print(f"Cannot use that output location ({error}). Try again.")
 
 
+def _append_url_log(output_root: Path, page_urls: list[str]) -> Path:
+    output_root.mkdir(parents=True, exist_ok=True)
+    log_path = output_root / "log.txt"
+    with log_path.open("a", encoding="utf-8", newline="\n") as log_file:
+        for page_url in page_urls:
+            log_file.write(page_url + "\n")
+    return log_path
+
+
 def _resolve_inputs(
     args: argparse.Namespace,
     on_page_ready=None,
@@ -1438,6 +1447,11 @@ def _run_main() -> int:
             main_folder = output_root / range_category / folder_name
         else:
             main_folder = output_root / folder_name
+        try:
+            log_path = _append_url_log(output_root, page_urls)
+            print(f"URL log updated: {log_path}")
+        except OSError as error:
+            print(f"Could not update URL log: {error}")
         image_jobs: list[tuple[str, str, Path]] = []
         chapter_folders: list[Path] = []
         for index, page_url in enumerate(page_urls, start=1):
