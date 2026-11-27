@@ -40,7 +40,7 @@ For a number range, choose **Chapter pages** to save the page images as one PDF 
 
 For chapter / manga downloads, choose **Complete** or **On Going**. The selected status is added to the destination folder name, such as `abc (Complete)`.
 
-Every URL mode offers an optional group folder. For multiple URLs, the group contains each URL's named subfolder; for one URL or a range, it contains the named download folder. Then choose the number of concurrent downloads (default: 30) and select the output location. The default is `Pictures\Output-Scrapping` under your Windows user profile. Enter `B` at the output prompt to open a folder picker.
+Every URL mode offers an optional group folder. For manga/chapter downloads, previously created groups for the selected output and category are offered again. For multiple URLs, the group contains each URL's named subfolder; for one URL or a range, it contains the named download folder. Then choose the number of concurrent downloads (default: 30) and select the output location. The default is `Pictures\Output-Scrapping` under your Windows user profile. Enter `B` at the output prompt to open a folder picker.
 
 Interactive mode uses a browser to find JavaScript-rendered and lazy-loaded media. It recognizes image formats supplied in URL query parameters and requests the original size for supported X media URLs when available. Scrolling stops after the page remains idle at the bottom, with a safety limit of 400 scroll steps. Progress updates include an estimated time left for the current page and remaining URLs. Invalid inputs are explained and requested again.
 

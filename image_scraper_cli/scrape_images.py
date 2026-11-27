@@ -710,6 +710,108 @@ def _manifest_path(destination: Path) -> Path:
     return state_root / "ImageScraper" / "manifests" / f"{destination_key}.json"
 
 
+def _manga_group_registry_path() -> Path:
+    if os.name == "nt":
+        state_root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        state_root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return state_root / "ImageScraper" / "manga_groups.json"
+
+
+def _manga_group_names(group_parent: Path) -> list[str]:
+    parent_key = os.path.normcase(str(group_parent.resolve()))
+    registry_path = _manga_group_registry_path()
+    names: list[str] = []
+    try:
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        for item in registry.get("groups", []):
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if (
+                item.get("parent") == parent_key
+                and isinstance(name, str)
+                and (group_parent / name).is_dir()
+                and name not in names
+            ):
+                names.append(name)
+    except (OSError, json.JSONDecodeError, AttributeError, TypeError):
+        pass
+
+    try:
+        for candidate in sorted(group_parent.iterdir(), key=lambda path: path.name.casefold()):
+            if candidate.is_dir() and any(child.is_dir() for child in candidate.iterdir()):
+                if candidate.name not in names:
+                    names.append(candidate.name)
+    except OSError:
+        pass
+    return names
+
+
+def _remember_manga_group(group_parent: Path, name: str) -> None:
+    registry_path = _manga_group_registry_path()
+    parent_key = os.path.normcase(str(group_parent.resolve()))
+    try:
+        registry_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            registry = json.loads(registry_path.read_text(encoding="utf-8"))
+            groups = registry.get("groups", [])
+            if not isinstance(groups, list):
+                groups = []
+        except (OSError, json.JSONDecodeError, AttributeError, TypeError):
+            groups = []
+        if not any(item.get("parent") == parent_key and item.get("name") == name
+                   for item in groups if isinstance(item, dict)):
+            groups.append({"parent": parent_key, "name": name})
+        registry_path.write_text(json.dumps({"groups": groups}, indent=2), encoding="utf-8")
+    except OSError as error:
+        print(f"Could not remember this group for next time: {error}")
+
+
+def _select_manga_group(group_parent: Path) -> str | None:
+    existing = _manga_group_names(group_parent)
+    print(f"\nManga / manhua group folders under {group_parent}:")
+    for index, name in enumerate(existing, start=1):
+        print(f"  {index}) {name}")
+    create_option = len(existing) + 1
+    no_group_option = create_option + 1
+    print(f"  {create_option}) Create a new group folder")
+    print(f"  {no_group_option}) No group folder")
+
+    def validate_choice(value: str) -> None:
+        if not value.isdigit() or not 1 <= int(value) <= no_group_option:
+            raise ValueError(f"Choose a number from 1 to {no_group_option}")
+
+    choice = int(_prompt_validated(
+        "Choose a group folder",
+        validate_choice,
+        f"Enter a number from 1 to {no_group_option}.",
+        str(no_group_option),
+    ))
+    if choice <= len(existing):
+        name = existing[choice - 1]
+        _remember_manga_group(group_parent, name)
+        return name
+    if choice == create_option:
+        while True:
+            name = _prompt_validated(
+                "New group folder name",
+                _validate_folder_name,
+                "Enter one valid folder name without Windows-invalid characters.",
+            )
+            if name.casefold() in {item.casefold() for item in existing}:
+                print("That group already exists. Choose it from the list or enter a different name.")
+                continue
+            try:
+                (group_parent / name).mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                print(f"Cannot create that group folder ({error}). Try again.")
+                continue
+            _remember_manga_group(group_parent, name)
+            return name
+    return None
+
+
 def _load_manifest(manifest_path: Path) -> dict | None:
     try:
         content = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1191,28 +1293,6 @@ def _resolve_inputs(
                     used_names.add(name.casefold())
                     url_folder_names.append(name)
                     break
-            _refresh_interactive_screen(
-                "URL mode: Multiple URLs",
-                *[
-                    f"URL {index}: {url} -> {url_folder_names[index - 1]}"
-                    for index, url in enumerate(raw_urls, start=1)
-                ],
-                "Group these URL folders?",
-            )
-            print("  1) Yes, put them inside a group folder")
-            print("  2) No, keep them directly in the output folder")
-            group_choice = _prompt_validated(
-                "Choose an option",
-                _validate_range_content,
-                "Enter 1 to create a group folder or 2 to skip grouping.",
-                "2",
-            )
-            if group_choice == "1":
-                url_group_name = _prompt_validated(
-                    "Group folder name",
-                    _validate_folder_name,
-                    "Enter one valid folder name without Windows-invalid characters.",
-                )
         elif mode == "3":
             is_range_mode = True
             raw_urls, _ = _prompt_numbered_url_range(args.base_url)
@@ -1332,9 +1412,6 @@ def _resolve_inputs(
             )
         page_urls.append(_resolve_page_url(raw_url, base_url))
 
-    if on_page_ready:
-        on_page_ready(page_urls)
-
     if folder_name is None:
         folder_name = args.folder or _prompt_validated(
             "Folder name",
@@ -1354,23 +1431,6 @@ def _resolve_inputs(
         status_suffix = "Complete" if status_choice == "1" else "On Going"
         folder_name = f"{folder_name} ({status_suffix})"
 
-    if interactive and mode in {"1", "3", "4"}:
-        print("\nGroup this download?")
-        print("  1) Yes, put it inside a group folder")
-        print("  2) No")
-        group_choice = _prompt_validated(
-            "Choose an option",
-            _validate_range_content,
-            "Enter 1 to create a group folder or 2 to skip grouping.",
-            "2",
-        )
-        if group_choice == "1":
-            url_group_name = _prompt_validated(
-                "Group folder name",
-                _validate_folder_name,
-                "Enter one valid folder name without Windows-invalid characters.",
-            )
-
     # Scanning stops automatically after the page stays idle at the bottom;
     # keep a high safety ceiling without asking the user to set it.
     max_scrolls = 400
@@ -1389,6 +1449,28 @@ def _resolve_inputs(
 
     output_text = args.output or _prompt_output_location()
     output_root = Path(output_text).expanduser().resolve()
+    if interactive and mode in {"1", "2", "3", "4"}:
+        if manga_category:
+            group_parent = output_root / (range_category or "")
+            url_group_name = _select_manga_group(group_parent)
+        else:
+            print("\nGroup this download?")
+            print("  1) Yes, put it inside a group folder")
+            print("  2) No")
+            group_choice = _prompt_validated(
+                "Choose an option",
+                _validate_range_content,
+                "Enter 1 to create a group folder or 2 to skip grouping.",
+                "2",
+            )
+            if group_choice == "1":
+                url_group_name = _prompt_validated(
+                    "Group folder name",
+                    _validate_folder_name,
+                    "Enter one valid folder name without Windows-invalid characters.",
+                )
+    if on_page_ready:
+        on_page_ready(page_urls)
     return (
         page_urls, selected_media, folder_name, output_root, max_scrolls, workers,
         interactive, manga_category, range_category, url_folder_names,
