@@ -259,8 +259,27 @@ def _rendered_page_assets(page_url: str, timeout: float, max_scrolls: int) -> tu
     host = (urlparse(page_url).hostname or "").lower()
     is_x_page = host in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"}
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=not is_x_page)
-        page = browser.new_page(viewport={"width": 1600, "height": 1200}, device_scale_factor=1)
+        attached_to_brave = False
+        if is_x_page:
+            try:
+                browser = playwright.chromium.connect_over_cdp("http://127.0.0.1:9222")
+                if not browser.contexts:
+                    raise RuntimeError("Brave's remote debugging endpoint has no browser context")
+                context = browser.contexts[0]
+                page = context.new_page()
+                attached_to_brave = True
+                print("Using your open Brave session for X.")
+            except Exception:
+                browser = playwright.chromium.launch(headless=False)
+                page = browser.new_page(viewport={"width": 1600, "height": 1200}, device_scale_factor=1)
+                print(
+                    "Brave's remote debugging endpoint was not found on port 9222. "
+                    "Opened a temporary browser; to reuse Brave, start it with "
+                    "--remote-debugging-port=9222."
+                )
+        else:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1600, "height": 1200}, device_scale_factor=1)
         page.set_default_timeout(timeout_ms)
         try:
             page.goto(page_url, wait_until="domcontentloaded", timeout=timeout_ms)
@@ -271,11 +290,11 @@ def _rendered_page_assets(page_url: str, timeout: float, max_scrolls: int) -> tu
 
             if is_x_page:
                 print(
-                    "\nX is open in a temporary browser. Sign in if needed, and make sure "
+                    "\nThe X page is open in the browser. Sign in if needed, and make sure "
                     "the profile's Media tab is visible."
                 )
                 try:
-                    input("Press Enter here to scan. This browser session is not saved: ")
+                    input("Press Enter here when the Media tab is ready: ")
                 except EOFError:
                     print("No terminal input is available; continuing without signing in.")
                 if page.url.rstrip("/") != page_url.rstrip("/"):
@@ -401,7 +420,10 @@ def _rendered_page_assets(page_url: str, timeout: float, max_scrolls: int) -> tu
             print(f"  Finished scanning after at most {min(step + 1, max_scrolls)} scroll steps.")
             return found, found_videos
         finally:
-            browser.close()
+            if attached_to_brave:
+                page.close()
+            else:
+                browser.close()
 
 
 def _absolute_urls(page_url: str, raw_urls: list[str]) -> list[str]:
