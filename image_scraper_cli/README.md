@@ -1,47 +1,76 @@
-# Aforar Scraping CLI
+# Image Scraper CLI
 
-A Python command-line utility for collecting images and videos from web pages. It supports one URL, multiple URLs, numbered URL ranges, browser-rendered pages, duplicate detection, and optional chapter-to-PDF conversion.
+A Python command-line tool for saving images, GIFs, and videos referenced by web pages. It supports JavaScript-rendered pages, lazy-loaded media, numbered URL ranges, duplicate detection, and converting a range of chapter pages into PDFs.
 
 ## Requirements
 
 - Python 3.10 or newer
-- Pillow and pypdf for PDF creation and updates
 - Internet access to the pages and media hosts
+- Pillow and pypdf for chapter PDF creation and updates
+- Playwright and Chromium for browser-rendered pages
 
-Install the project and its dependencies:
+## Install
 
-```powershell
-python -m pip install -e .
-```
-
-Install browser support when a site loads its media with JavaScript:
+Open PowerShell in this folder and install the project:
 
 ```powershell
 python -m pip install -e ".[browser]"
 python -m playwright install chromium
 ```
 
+Pillow and pypdf are installed as project dependencies. Browser mode is enabled automatically when you run the interactive CLI.
+
 ## Interactive use
 
-Run:
+Start the CLI:
 
 ```powershell
 python scrape_images.py
 ```
 
-Choose one URL, multiple URLs, or a numbered range. Range mode offers **Chapter pages** (one PDF per URL) or **Random images**. Chapter PDFs are saved in a named folder under `OUTPUT\Chapter PDFs`; random-image ranges use a named folder under `OUTPUT\Random Images`.
+Choose a URL mode:
 
-For other URL modes, choose which media types to download. The CLI then asks for a folder name, concurrent download count, and output location. The default output folder is `Pictures\Output-Scrapping` in the current user's profile. Type `B` at the output prompt to open the folder picker.
+1. **One URL** — enter a page URL or a relative path.
+2. **Multiple URLs** — enter each URL on its own line, then press Enter on an empty prompt.
+3. **URL number range** — enter the first and last URLs. They must use the same website and URL pattern, with the changing number at the end of the path. The range includes both endpoints. For example, `/g/12345/1/` through `/g/12345/20/` selects 20 pages.
 
-Invalid input is explained and prompted again. Browser scrolling is automatic and stops after the page remains idle at the bottom, with a safety ceiling of 400 steps. Interactive mode uses browser rendering automatically.
+For a number range, choose **Chapter pages** to save the page images as one PDF per URL, or **Random images** to save media normally. For other modes, choose images, GIFs, videos, or a combination such as `1,3`.
+
+Then enter a destination folder name, choose the number of concurrent downloads (default: 30), and select the output location. The default is `Pictures\Output-Scrapping` under your Windows user profile. Enter `B` at the output prompt to open a folder picker.
+
+Interactive mode uses a browser to find JavaScript-rendered and lazy-loaded media. Scrolling stops after the page remains idle at the bottom, with a safety limit of 400 scroll steps. Invalid inputs are explained and requested again.
+
+## Output
+
+Number-range chapter PDFs are saved under:
+
+```text
+OUTPUT\Chapter PDFs\<folder-name>
+```
+
+Number-range random media is saved under:
+
+```text
+OUTPUT\Random Images\<folder-name>
+```
+
+Other URL modes save media under the selected folder in the output location. Existing files are preserved, already-downloaded media is skipped, and filename collisions receive a numeric suffix. PDFs retain source image dimensions and use high-quality encoding; source images are removed after successful conversion.
 
 ## Command-line use
+
+Download from one page without interactive prompts:
 
 ```powershell
 python scrape_images.py --url "https://example.com/gallery" --folder "example-gallery" --output "D:\Pictures"
 ```
 
-Repeat `--url` for multiple pages. For a relative path, add `--base-url`:
+Repeat `--url` to scan several pages:
+
+```powershell
+python scrape_images.py --url "https://example.com/first" --url "https://example.com/second" --folder "example-gallery" --output "D:\Pictures" --workers 30
+```
+
+For a relative path, supply its website base URL:
 
 ```powershell
 python scrape_images.py --url "/gallery" --base-url "https://example.com" --folder "example-gallery" --output "D:\Pictures"
@@ -49,12 +78,12 @@ python scrape_images.py --url "/gallery" --base-url "https://example.com" --fold
 
 Useful options:
 
-- `--workers 30` downloads concurrently; the default is 30 and the allowed range is 1–64.
-- `--media images,gifs,videos` selects media types.
-- `--max-images 25` limits the number of candidate images processed.
-- `--timeout 30` sets each request timeout in seconds.
-- `--render` enables headless Chromium for JavaScript-rendered or lazy-loaded media.
-- `--no-render` uses basic HTML parsing.
-- `--help` lists all options.
+- `--media images,gifs,videos` — select media types. For example, `--media gifs,videos` downloads GIFs and videos.
+- `--workers 30` — set concurrent downloads; valid values are 1–64.
+- `--max-images 25` — limit the number of image candidates; `0` means no limit.
+- `--timeout 30` — set the request timeout in seconds.
+- `--render` — use headless Chromium to find JavaScript-rendered or lazy-loaded media.
+- `--no-render` — use basic HTML parsing.
+- `--help` — list all options.
 
-Downloads are deduplicated, existing files are preserved, and filename collisions receive a numeric suffix. Duplicate-tracking data is stored in the user's application-data directory, outside download folders. PDF pages retain their original pixel dimensions and use high-quality encoding; temporary source images are removed after successful conversion.
+Duplicate tracking is stored in the user's application-data directory, outside the output folders.
