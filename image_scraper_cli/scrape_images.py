@@ -36,11 +36,27 @@ VIDEO_CONTENT_TYPES = {
 }
 EXCLUDED_ASSET_TERMS = (
     ".image_scraper_manifest",
+    ".avif",
     "diamond",
     "logofull",
     "logomobile",
     "logoshort",
+    "hentailogoshort",
+    "hentailogomobile",
+    "hentailogofull",
+    "dblogo",
+    "db-logo",
+    "db_logo",
+    "purple-logo",
+    "logo-db",
+    "og-createhentai-en-us",
 )
+EXCLUDED_FILENAMES = {
+    "hentailogoshort.webp",
+    "hentailogomobile.webp",
+    "hentailogofull.webp",
+    "og-createhentai-en-us.webp",
+}
 CSS_URL_RE = re.compile(r"url\(\s*(['\"]?)(.*?)\1\s*\)", re.IGNORECASE)
 
 
@@ -140,7 +156,60 @@ def _looks_like_video(value: str) -> bool:
 
 def _is_excluded_asset(value: str) -> bool:
     normalized = unquote(value).lower()
+    path = urlparse(normalized).path
+    if Path(path).suffix == ".avif" or Path(path).name in EXCLUDED_FILENAMES:
+        return True
     return any(term in normalized for term in EXCLUDED_ASSET_TERMS)
+
+
+def _is_purple_db_logo(data: bytes, url: str) -> bool:
+    """Detect small purple DB logo/watermark images so they are never saved."""
+    lowered = unquote(url).lower()
+    if any(token in lowered for token in ("dblogo", "db-logo", "db_logo", "hentailogo")):
+        return True
+    try:
+        from io import BytesIO
+        from PIL import Image
+    except ImportError:
+        return False
+    try:
+        with Image.open(BytesIO(data)) as img:
+            width, height = img.size
+            if width > 320 or height > 320:
+                return False
+            rgba = img.convert("RGBA")
+            rgba.thumbnail((64, 64))
+            pixels = list(rgba.get_flattened_data() if hasattr(rgba, "get_flattened_data") else rgba.getdata())
+    except Exception:
+        return False
+    visible = [p for p in pixels if p[3] > 32]
+    if not visible:
+        return False
+    purple = sum(
+        1 for r, g, b, _ in visible
+        if r > 60 and b > 90 and g < min(r, b) * 0.72 and abs(r - b) < 110
+    )
+    is_purple_dominant = (purple / len(visible)) >= 0.45
+    if is_purple_dominant and ("logo" in lowered or "db" in Path(urlparse(lowered).path).stem):
+        return True
+    return False
+
+
+def _cleanup_excluded_files(root: Path) -> int:
+    """Remove unwanted .avif and known logo files recursively under root."""
+    if not root.exists():
+        return 0
+    removed = 0
+    for path in list(root.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() == ".avif" or path.name.lower() in EXCLUDED_FILENAMES:
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
 
 
 def _validated_http_url(value: str) -> str:
@@ -207,7 +276,14 @@ def _expand_url_range(start_url: str, end_url: str) -> list[str]:
     return urls
 
 
-def _fetch(url: str, timeout: float, referer: str | None = None) -> tuple[bytes, str, str | None]:
+def _fetch(
+    url: str,
+    timeout: float,
+    referer: str | None = None,
+    retries: int = 3,
+) -> tuple[bytes, str, str | None]:
+    import http.client
+
     headers = {
         "User-Agent": USER_AGENT,
         # Prefer JPEG/PNG when a server supports content negotiation. Advertising
@@ -216,12 +292,26 @@ def _fetch(url: str, timeout: float, referer: str | None = None) -> tuple[bytes,
     }
     if referer:
         headers["Referer"] = referer
-    request = Request(url, headers=headers)
-    with urlopen(request, timeout=timeout) as response:
-        data = response.read()
-        content_type = response.headers.get_content_type().lower()
-        disposition = response.headers.get("Content-Disposition")
-    return data, content_type, disposition
+    last_error: Exception | None = None
+    for attempt in range(retries + 1):
+        request = Request(url, headers=headers)
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                data = response.read()
+                content_type = response.headers.get_content_type().lower()
+                disposition = response.headers.get("Content-Disposition")
+            return data, content_type, disposition
+        except HTTPError as error:
+            last_error = error
+            if error.code not in {429, 500, 502, 503, 504} or attempt >= retries:
+                raise
+        except (URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+            last_error = error
+            if attempt >= retries:
+                raise
+        time.sleep(min(8.0, 1.0 * (2 ** attempt)))
+    assert last_error is not None
+    raise last_error
 
 
 def _filename_for(url: str, content_type: str, disposition: str | None) -> str:
@@ -582,7 +672,7 @@ def _convert_chapters_to_pdfs(chapter_folders: list[Path], output_folder: Path) 
     converted = 0
     for chapter_folder in chapter_folders:
         chapter_name = chapter_folder.name
-        chapter_match = re.fullmatch(r"chapter-(\d+)", chapter_name, re.IGNORECASE)
+        chapter_match = re.fullmatch(r"chapter-(\d+(?:\.\d+)?(?:-[a-z0-9-]+)?)", chapter_name, re.IGNORECASE)
         chapter_number = chapter_match.group(1) if chapter_match else chapter_name
         pdf_stem = f"{output_folder.name}-{chapter_number}"
         pdf_path = output_folder / f"{pdf_stem}.pdf"
@@ -687,10 +777,44 @@ def _convert_chapters_to_pdfs(chapter_folders: list[Path], output_folder: Path) 
                 pending_pdf.unlink()
             for page in pages:
                 page.close()
+    deduped = _dedupe_uncensored_vs_standard_pdfs(output_folder)
+    if deduped:
+        print(f"Removed {deduped} standard chapter PDF(s) superseded by uncensored versions.")
     if converted:
         print(f"Created or updated {converted} chapter PDF(s) in {output_folder}.")
     else:
         print(f"Chapter PDFs are saved in {output_folder}.")
+
+
+def _dedupe_uncensored_vs_standard_pdfs(root: Path) -> int:
+    """Remove standard <name>-N.pdf files when <name>-N-uncensored.pdf exists in the same folder."""
+    if not root.is_dir():
+        return 0
+    unc_pattern = re.compile(r"^(.+)-(\d+(?:\.\d+)?)-uncensored(?:_\d+)?\.pdf$", re.IGNORECASE)
+    removed = 0
+    for unc_pdf in list(root.rglob("*.pdf")):
+        if not unc_pdf.is_file():
+            continue
+        match = unc_pattern.fullmatch(unc_pdf.name)
+        if not match:
+            continue
+        prefix, ch_num = match.group(1), match.group(2)
+        std_pattern = re.compile(
+            rf"^{re.escape(prefix)}-{re.escape(ch_num)}(?:_\d+)?\.pdf$",
+            re.IGNORECASE,
+        )
+        parent = unc_pdf.parent
+        for candidate in list(parent.iterdir()):
+            if candidate.is_file() and std_pattern.fullmatch(candidate.name):
+                try:
+                    candidate.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        std_ch_dir = parent / f"chapter-{ch_num}"
+        if std_ch_dir.is_dir():
+            shutil.rmtree(std_ch_dir, ignore_errors=True)
+    return removed
 
 
 def _file_digest(path: Path) -> str:
@@ -944,10 +1068,10 @@ def download_images(
                     or _looks_like_image(image_url)
                     or _looks_like_video(image_url)
                 )
-                if not is_media:
+                if not is_media or content_type == "image/avif" or _is_excluded_asset(image_url) or _is_purple_db_logo(data, image_url):
                     skipped_non_media += 1
                     skip_messages.append(
-                        f"Skipped non-media page response: {image_url} (the URL opens a page, not a direct media file)"
+                        f"Skipped non-media or excluded asset: {image_url}"
                     )
                 else:
                     filename = _filename_for(image_url, content_type, disposition)
@@ -1005,6 +1129,7 @@ def download_images(
     elapsed = time.monotonic() - started
     print(f"\nFinished downloads in {_format_duration(elapsed)}.")
     for destination, manifest in manifests.items():
+        _cleanup_excluded_files(destination)
         _write_manifest(destination, manifest)
     for error in errors:
         print(f"  {error}")
@@ -1096,8 +1221,8 @@ def _validate_worker_count(value: str) -> None:
 
 
 def _validate_url_mode(value: str) -> None:
-    if value not in {"0", "1", "2", "3", "4"}:
-        raise ValueError("Choose 0, 1, 2, 3, or 4")
+    if value not in {"0", "1", "2", "3", "4", "5", "6", "7", "8"}:
+        raise ValueError("Choose 0, 1, 2, 3, 4, 5, 6, 7, or 8")
 
 
 def _validate_range_content(value: str) -> None:
@@ -1190,8 +1315,123 @@ def _browse_output_location(initial_dir: Path) -> str:
             root.destroy()
 
 
+def _settings_path() -> Path:
+    if os.name == "nt":
+        state_root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        state_root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    return state_root / "ImageScraper" / "settings.json"
+
+
+def _get_default_output_root() -> Path:
+    fallback = Path.home() / "Pictures" / "Output-Scrapping"
+    settings_file = _settings_path()
+    try:
+        data = json.loads(settings_file.read_text(encoding="utf-8"))
+        saved = data.get("default_output")
+        if isinstance(saved, str) and saved.strip():
+            return Path(saved).expanduser()
+    except (OSError, json.JSONDecodeError, AttributeError, TypeError):
+        pass
+    return fallback
+
+
+def _save_default_output_root(path: Path) -> None:
+    settings_file = _settings_path()
+    settings_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        data = json.loads(settings_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    data["default_output"] = str(path.expanduser().resolve())
+    settings_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def _rewrite_processed_paths(old_root: Path, new_root: Path) -> None:
+    processed_file = new_root / "processed.txt"
+    if not processed_file.is_file():
+        return
+    old_prefix = str(old_root.resolve())
+    new_prefix = str(new_root.resolve())
+    updated_lines: list[str] = []
+    for line in processed_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if "\t" in stripped:
+            url_part, dir_part = stripped.split("\t", 1)
+            dir_str = dir_part.strip()
+            if os.path.normcase(dir_str).startswith(os.path.normcase(old_prefix)):
+                dir_str = new_prefix + dir_str[len(old_prefix):]
+            updated_lines.append(f"{url_part.strip()}\t{dir_str}")
+        else:
+            updated_lines.append(stripped)
+    processed_file.write_text("\n".join(updated_lines) + ("\n" if updated_lines else ""), encoding="utf-8")
+
+
+def _run_settings_mode() -> None:
+    while True:
+        current = _get_default_output_root()
+        _refresh_interactive_screen("Mode: Settings", f"Current default Output-Scrapping: {current}")
+        print("Settings options:")
+        print("  1) Change default Output-Scrapping folder")
+        print("  2) Move Output-Scrapping folder to another location")
+        print("  3) Copy Output-Scrapping folder to another location")
+        print("  4) Back")
+        choice = _prompt_validated(
+            "Choose an option",
+            lambda v: (_ for _ in ()).throw(ValueError()) if v not in {"1", "2", "3", "4"} else None,
+            "Enter 1, 2, 3, or 4.",
+            "4",
+        )
+        if choice == "4":
+            return
+        if choice == "1":
+            new_path_str = _prompt_output_location(str(current))
+            new_path = Path(new_path_str).expanduser().resolve()
+            _save_default_output_root(new_path)
+            print(f"Default Output-Scrapping folder updated to: {new_path}")
+        elif choice in {"2", "3"}:
+            src = current.expanduser().resolve()
+            if not src.exists():
+                print(f"Source folder does not exist yet: {src}")
+                continue
+            action = "Move" if choice == "2" else "Copy"
+            print(f"\nSelect destination parent or target folder for {action}:")
+            dest_str = _prompt_output_location(str(src))
+            dest = Path(dest_str).expanduser().resolve()
+            if os.path.normcase(str(dest)) == os.path.normcase(str(src)):
+                print("Destination is the same as the current folder.")
+                continue
+            try:
+                if dest.is_relative_to(src):
+                    print("Destination cannot be inside the source folder.")
+                    continue
+            except AttributeError:
+                pass
+            try:
+                print(f"{action}ing files from {src} to {dest}...")
+                shutil.copytree(src, dest, dirs_exist_ok=True)
+                _rewrite_processed_paths(src, dest)
+                if choice == "2":
+                    shutil.rmtree(src)
+                    _save_default_output_root(dest)
+                    print(f"Moved successfully and updated default folder to: {dest}")
+                else:
+                    print(f"Copied successfully to: {dest}")
+                    print("Set copied folder as the new default?\n  1) Yes\n  2) No")
+                    sw = _prompt_validated("Choose an option", _validate_range_content, "Enter 1 or 2.", "2")
+                    if sw == "1":
+                        _save_default_output_root(dest)
+                        print(f"Default Output-Scrapping folder updated to: {dest}")
+            except Exception as error:
+                print(f"{action} failed: {error}")
+
+
 def _prompt_output_location(default: str | None = None) -> str:
-    default_path = Path(default).expanduser() if default else Path.home() / "Pictures" / "Output-Scrapping"
+    default_path = Path(default).expanduser() if default else _get_default_output_root()
     default_text = str(default_path)
     while True:
         raw_value = input(f"OUTPUT [{default_text}] (type B to browse): ").strip()
@@ -1226,7 +1466,7 @@ def _append_url_log(output_root: Path, page_urls: list[str]) -> Path:
 def _resolve_inputs(
     args: argparse.Namespace,
     on_page_ready=None,
-) -> tuple[list[str], set[str], str, Path, int, int, bool, str | None, str | None, list[str] | None, str | None]:
+) -> tuple[list[str], set[str], str, Path, int, int, bool, str | None, str | None, list[str] | None, str | None] | None:
     interactive = args.url is None
     is_range_mode = False
     url_folder_names = None
@@ -1234,20 +1474,37 @@ def _resolve_inputs(
     if args.url:
         raw_urls = args.url
     else:
-        print("\nURL modes:")
+        _refresh_interactive_screen(f"Default Output: {_get_default_output_root()}")
+        print("URL modes:")
         print("  1) One URL")
         print("  2) Multiple URLs")
         print("  3) URL number range")
         print("  4) Multiple number ranges")
+        print("  5) URL List Manhwa - Manga")
+        print("  6) URL List IMAGES")
+        print("  7) Check & repair PDFs")
+        print("  8) Settings")
         print("  0) Exit")
         mode = _prompt_validated(
             "Choose URL mode",
             _validate_url_mode,
-            "Enter 0, 1, 2, 3, or 4.",
+            "Enter 0, 1, 2, 3, 4, 5, 6, 7, or 8.",
             "1",
         )
         if mode == "0":
             raise SystemExit(0)
+        if mode == "5":
+            _run_update_file_mode(args, list_kind="manhwa")
+            return None
+        if mode == "6":
+            _run_update_file_mode(args, list_kind="images")
+            return None
+        if mode == "7":
+            _run_check_mode(args)
+            return None
+        if mode == "8":
+            _run_settings_mode()
+            return None
         if mode == "1":
             raw_urls = [_prompt_validated(
                 "URL",
@@ -1449,6 +1706,9 @@ def _resolve_inputs(
 
     output_text = args.output or _prompt_output_location()
     output_root = Path(output_text).expanduser().resolve()
+    deduped_existing = _dedupe_uncensored_vs_standard_pdfs(output_root)
+    if deduped_existing:
+        print(f"\nCleaned up {deduped_existing} existing standard PDF(s) that already had uncensored versions.")
     if interactive and mode in {"1", "2", "3", "4"}:
         if manga_category:
             group_parent = output_root / (range_category or "")
@@ -1476,6 +1736,1516 @@ def _resolve_inputs(
         interactive, manga_category, range_category, url_folder_names,
         url_group_name,
     )
+
+
+def _best_srcset_url(srcset: str) -> str | None:
+    """Return the highest-resolution URL from an HTML srcset attribute."""
+    best_url = None
+    best_score = -1.0
+    for item in srcset.split(","):
+        parts = item.strip().split()
+        if not parts:
+            continue
+        url = parts[0]
+        score = 0.0
+        if len(parts) > 1:
+            descriptor = parts[1].lower()
+            if descriptor.endswith("w") and descriptor[:-1].isdigit():
+                score = float(descriptor[:-1])
+            elif descriptor.endswith("x"):
+                try:
+                    score = float(descriptor[:-1]) * 1000.0
+                except ValueError:
+                    pass
+        if best_url is None or score >= best_score:
+            best_url = url
+            best_score = score
+    return best_url
+
+
+def _sanitize_filename(value: str, fallback: str = "item") -> str:
+    cleaned = re.sub(r"[<>:\"/\\|?*\x00-\x1f]", "_", value).strip(" .")
+    return cleaned or fallback
+
+
+def _series_name_from_url(url: str) -> str:
+    segments = [seg for seg in urlparse(url).path.split("/") if seg]
+    slug = unquote(segments[-1]) if segments else "series"
+    pretty = re.sub(r"[-_]+", " ", slug).strip()
+    if pretty and pretty.islower():
+        pretty = pretty.title()
+    return _sanitize_filename(pretty, "Series")
+
+
+def _chapter_sort_key(label: str) -> tuple[int, float, str]:
+    match = re.match(r"^(\d+(?:\.\d+)?)", label)
+    if match:
+        return (0, float(match.group(1)), label.casefold())
+    return (1, 0.0, label.casefold())
+
+
+class SeriesPageParser(HTMLParser):
+    """Extract title, cover, synopsis, cast-strip characters, and chapter links from a series page."""
+
+    CHAPTER_HREF_RE = re.compile(
+        r"(?:^|/)(?:chapter|ch)-(\d+(?:\.\d+)?(?:-uncensored)?)(?:/|$|\?|#)",
+        re.IGNORECASE,
+    )
+
+    def __init__(self, page_url: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.page_url = page_url
+        self.series_title: str | None = None
+        self.og_image: str | None = None
+        self.meta_description: str | None = None
+        self.cover_url: str | None = None
+        self.synopsis_parts: list[str] = []
+        self.characters: list[tuple[str, str]] = []
+        self.chapters: dict[str, str] = {}
+        self.edition_urls: dict[str, str] = {}
+        self._stack: list[tuple[str, set[str]]] = []
+        self._active: dict[str, int] = {
+            "ignored": 0,
+            "title": 0,
+            "synopsis": 0,
+            "synopsis_skip": 0,
+            "cast": 0,
+            "cover": 0,
+            "char_h3": 0,
+        }
+        self._seen_char_urls: set[str] = set()
+        self._current_char_url: str | None = None
+        self._current_char_name_parts: list[str] = []
+        self._current_li_number: str | None = None
+
+    def _classes_and_id(self, attrs: dict[str, str]) -> tuple[set[str], str]:
+        classes = {c.lower() for c in attrs.get("class", "").split() if c}
+        elem_id = attrs.get("id", "").lower()
+        return classes, elem_id
+
+    def _pick_img_url(self, attrs: dict[str, str]) -> str | None:
+        for attr in ("srcset", "data-srcset"):
+            if attrs.get(attr):
+                best = _best_srcset_url(attrs[attr])
+                if best:
+                    return best
+        for attr in ("data-original", "data-src", "data-lazy-src", "src"):
+            val = (attrs.get(attr) or "").strip()
+            if val:
+                return val
+        return None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        values = {k.lower(): v for k, v in attrs if v is not None}
+        is_void = tag in {"meta", "img", "br", "hr", "input", "link", "source"}
+        classes, elem_id = self._classes_and_id(values)
+
+        if tag == "meta":
+            prop = (values.get("property") or values.get("name") or "").lower()
+            content = (values.get("content") or "").strip()
+            if prop == "og:image" and content and not self.og_image:
+                self.og_image = content
+            elif prop in {"description", "og:description"} and content and not self.meta_description:
+                self.meta_description = content
+            return
+
+        entered: set[str] = set()
+        if not is_void:
+            if (
+                tag in {"header", "footer", "dialog"}
+                or bool(classes & {"shelf", "scene-timeline", "series-backdrop", "reviews", "age-gate"})
+            ):
+                entered.add("ignored")
+
+            if self._active["ignored"] == 0 and "ignored" not in entered:
+                if tag == "h1" and (elem_id == "series-title" or not self.series_title):
+                    entered.add("title")
+                if bool(classes & {"synopsis", "description", "summary", "story", "plot"}) or any(
+                    tok in elem_id for tok in ("synopsis", "description", "summary", "story")
+                ):
+                    entered.add("synopsis")
+                if self._active["synopsis"] > 0 and tag == "button":
+                    entered.add("synopsis_skip")
+                if "cast-strip" in classes or elem_id == "cast-list":
+                    entered.add("cast")
+                if self._active["cast"] > 0 and tag == "li":
+                    entered.add("char_tile")
+                if self._active["cast"] > 0 and tag == "h3":
+                    entered.add("char_h3")
+                if "series-cover" in classes or (
+                    bool(classes & {"cover", "poster", "series-thumb"}) and "cover-art" not in classes
+                ):
+                    entered.add("cover")
+
+            for flag in entered:
+                if flag in self._active:
+                    self._active[flag] += 1
+            self._stack.append((tag, entered))
+
+        if self._active["ignored"] > 0:
+            return
+
+        if tag == "li" and values.get("data-number"):
+            self._current_li_number = values["data-number"].strip()
+
+        if tag == "img":
+            raw_url = self._pick_img_url(values)
+            if not raw_url or raw_url.startswith(("data:", "blob:", "javascript:")):
+                return
+            abs_url = urldefrag(urljoin(self.page_url, raw_url))[0]
+            if _is_excluded_asset(abs_url):
+                return
+            if self._active["cast"] > 0:
+                self._current_char_url = abs_url
+                alt_name = (values.get("alt") or values.get("title") or "").strip()
+                if alt_name and not self._current_char_name_parts:
+                    self._current_char_name_parts.append(alt_name)
+            elif not self.cover_url and (
+                self._active["cover"] > 0
+                or "cover" in (values.get("class", "") + values.get("alt", "") + elem_id).lower()
+            ):
+                self.cover_url = abs_url
+
+        if tag == "a" and values.get("href"):
+            abs_href = urldefrag(urljoin(self.page_url, values["href"].strip()))[0]
+            parsed_href = urlparse(abs_href)
+            if parsed_href.netloc == urlparse(self.page_url).netloc:
+                edition = next(
+                    (val.lower() for key, val in parse_qsl(parsed_href.query) if key.lower() == "edition"),
+                    "",
+                )
+                if edition in {"standard", "uncensored"} and not self.CHAPTER_HREF_RE.search(parsed_href.path):
+                    self.edition_urls.setdefault(edition, abs_href)
+                    return
+                match = self.CHAPTER_HREF_RE.search(parsed_href.path)
+                if match:
+                    label = match.group(1)
+                    self.chapters.setdefault(label, abs_href)
+                elif self._current_li_number and self._active["cast"] == 0:
+                    self.chapters.setdefault(self._current_li_number, abs_href)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in {"meta", "img", "br", "hr", "input", "link", "source"}:
+            return
+        while self._stack:
+            popped_tag, entered = self._stack.pop()
+            if "char_tile" in entered:
+                if self._current_char_url and self._current_char_url not in self._seen_char_urls:
+                    self._seen_char_urls.add(self._current_char_url)
+                    char_name = " ".join(self._current_char_name_parts).strip()
+                    self.characters.append((self._current_char_url, char_name))
+                self._current_char_url = None
+                self._current_char_name_parts = []
+            if popped_tag == "li":
+                self._current_li_number = None
+            for flag in entered:
+                if flag in self._active:
+                    self._active[flag] = max(0, self._active[flag] - 1)
+            if popped_tag == tag:
+                break
+
+    def handle_data(self, data: str) -> None:
+        if self._active["ignored"] > 0:
+            return
+        text = data.strip()
+        if not text:
+            return
+        if self._active["title"] > 0 and not self.series_title:
+            self.series_title = text
+        elif self._active["synopsis"] > 0 and self._active["synopsis_skip"] == 0:
+            self.synopsis_parts.append(text)
+        elif self._active["char_h3"] > 0:
+            self._current_char_name_parts.append(text)
+
+
+def _head_url_exists(url: str, timeout: float) -> bool:
+    headers = {"User-Agent": USER_AGENT, "Cookie": "reader-adult=1"}
+    for method in ("HEAD", "GET"):
+        req_headers = dict(headers)
+        if method == "GET":
+            req_headers["Range"] = "bytes=0-0"
+        request = Request(url, headers=req_headers, method=method)
+        try:
+            with urlopen(request, timeout=timeout) as resp:
+                return 200 <= resp.status < 400
+        except HTTPError as error:
+            if method == "HEAD" and error.code == 405:
+                continue
+            return False
+        except (URLError, TimeoutError, OSError):
+            return False
+    return False
+
+
+def _head_probe_chapters(series_url: str, timeout: float) -> list[tuple[str, str]]:
+    """Fallback chapter discovery via parallel HEAD probes across common URL patterns."""
+    base = series_url.rstrip("/")
+    patterns = (
+        ("/chapter-{n}/", "{n}"),
+        ("/chapter-{n}-uncensored/", "{n}-uncensored"),
+        ("/chapter-{n}.0/", "{n}.0"),
+        ("/chapter-{n}.5/", "{n}.5"),
+        ("/ch-{n}/", "{n}"),
+        ("/ch-{n}-uncensored/", "{n}-uncensored"),
+        ("/{n}/", "{n}"),
+    )
+    found: dict[str, str] = {}
+    consecutive_misses = 0
+    batch_size = 5
+    start_n = 1
+    with ThreadPoolExecutor(max_workers=14) as pool:
+        while consecutive_misses < 5 and start_n <= 500:
+            futures = {}
+            for n in range(start_n, start_n + batch_size):
+                for path_tpl, label_tpl in patterns:
+                    candidate_url = f"{base}{path_tpl.format(n=n)}"
+                    label = label_tpl.format(n=n)
+                    futures[pool.submit(_head_url_exists, candidate_url, timeout)] = (n, label, candidate_url)
+            hits_by_n: dict[int, list[tuple[str, str]]] = {}
+            for future in as_completed(futures):
+                n, label, candidate_url = futures[future]
+                if future.result():
+                    hits_by_n.setdefault(n, []).append((label, candidate_url))
+            for n in range(start_n, start_n + batch_size):
+                if hits_by_n.get(n):
+                    consecutive_misses = 0
+                    has_plain = any(label == str(n) for label, _ in hits_by_n[n])
+                    for label, candidate_url in hits_by_n[n]:
+                        if has_plain and label == f"{n}.0":
+                            continue
+                        found.setdefault(label, candidate_url)
+                else:
+                    consecutive_misses += 1
+            start_n += batch_size
+    return sorted(found.items(), key=lambda item: _chapter_sort_key(item[0]))
+
+
+def _extract_chapter_script_urls(html: str, page_url: str) -> list[str]:
+    """Extract chapter page image URLs embedded in Next.js __next_f or inline script payloads."""
+    unescaped = html.replace("\\/", "/").replace("\\u0026", "&")
+    candidates = re.findall(
+        r"https?://[^\s\"'<>\\]+?\.(?:webp|png|jpe?g|gif)(?:\?[^\s\"'<>\\]*)?",
+        unescaped,
+        flags=re.IGNORECASE,
+    )
+    filtered: list[str] = []
+    seen: set[str] = set()
+    skip_substrings = ("/covers/", "/characters/", "/icons/", "/_next/", "opengraph-image", "favicon")
+    for raw in candidates:
+        clean = urldefrag(raw.strip())[0]
+        lowered = clean.lower()
+        if clean in seen or _is_excluded_asset(clean) or any(tok in lowered for tok in skip_substrings):
+            continue
+        seen.add(clean)
+        filtered.append(clean)
+    page_urls = [u for u in filtered if "/pages/" in urlparse(u).path.lower()]
+    if page_urls:
+        non_lead = [u for u in page_urls if not re.search(r"/\d+-lead-", urlparse(u).path, re.IGNORECASE)]
+        target_urls = non_lead or page_urls
+        # Group by the /pages/<chapter-uuid>/ directory so preloaded next/prev chapter pages are excluded.
+        groups: dict[str, list[str]] = {}
+        for u in target_urls:
+            parts = [p for p in urlparse(u).path.split("/") if p]
+            try:
+                pages_idx = [p.lower() for p in parts].index("pages")
+                group_key = parts[pages_idx + 1] if pages_idx + 1 < len(parts) else ""
+            except ValueError:
+                group_key = ""
+            groups.setdefault(group_key, []).append(u)
+        best_group = max(groups.values(), key=len)
+
+        def page_num_key(u: str) -> tuple[int, int, str]:
+            name = Path(urlparse(u).path).name
+            m = re.match(r"^(\d+)", name)
+            return (0, int(m.group(1)), name) if m else (1, 0, name)
+
+        return sorted(best_group, key=page_num_key)
+    return filtered
+
+
+class _Mode5Browser:
+    """Shared headless Playwright session for Mode 5 so pages aren't relaunched per chapter."""
+
+    _DOM_IMG_JS = """() => {
+      const out = [];
+      const push = v => { if (typeof v === 'string' && v.trim()) out.push(v.trim()); };
+      const ignored = 'header, footer, nav, dialog, .site-header, .site-footer, .avatar, .scene-cast, .shelf, .series-backdrop, .age-gate';
+      for (const img of document.querySelectorAll('img')) {
+        if (img.closest(ignored)) continue;
+        push(img.currentSrc);
+        push(img.src);
+        for (const a of ['data-src', 'data-original', 'data-lazy-src', 'data-image', 'data-url'])
+          push(img.getAttribute(a));
+        const srcset = img.getAttribute('srcset') || img.getAttribute('data-srcset');
+        if (srcset) {
+          const parts = srcset.split(',').map(s => s.trim().split(/\\s+/)[0]).filter(Boolean);
+          if (parts.length) push(parts[parts.length - 1]);
+        }
+      }
+      for (const source of document.querySelectorAll('picture source')) {
+        if (source.closest(ignored)) continue;
+        const srcset = source.getAttribute('srcset') || source.getAttribute('data-srcset');
+        if (srcset) {
+          const parts = srcset.split(',').map(s => s.trim().split(/\\s+/)[0]).filter(Boolean);
+          if (parts.length) push(parts[parts.length - 1]);
+        }
+      }
+      return [...new Set(out)];
+    }"""
+
+    def __init__(self, timeout: float, use_browser: bool = True) -> None:
+        self.timeout_ms = int(timeout * 1000)
+        self.use_browser = use_browser
+        self._pw = None
+        self._browser = None
+        self._context = None
+        self._page = None
+        self._seeded_origins: set[str] = set()
+
+    def __enter__(self) -> "_Mode5Browser":
+        if not self.use_browser:
+            return self
+        try:
+            from playwright.sync_api import sync_playwright
+            self._pw = sync_playwright().start()
+            self._browser = self._pw.chromium.launch(headless=True)
+            self._context = self._browser.new_context(viewport={"width": 1600, "height": 1200}, device_scale_factor=1)
+            self._context.add_init_script("""() => {
+              try {
+                const raw = localStorage.getItem('reader-settings-v1');
+                const cfg = raw ? JSON.parse(raw) : {};
+                if (!cfg.mode) cfg.mode = 'longstrip';
+                if (!cfg.layout) cfg.layout = 'vertical';
+                localStorage.setItem('reader-settings-v1', JSON.stringify(cfg));
+              } catch (e) {}
+            }""")
+            self._page = self._context.new_page()
+            self._page.set_default_timeout(self.timeout_ms)
+        except Exception:
+            self._cleanup()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._cleanup()
+
+    def _cleanup(self) -> None:
+        if self._context is not None:
+            try:
+                self._context.close()
+            except Exception:
+                pass
+            self._context = None
+        if self._browser is not None:
+            try:
+                self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
+        if self._pw is not None:
+            try:
+                self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+        self._page = None
+
+    def _ensure_adult_cookie(self, url: str) -> None:
+        if self._context is None:
+            return
+        parsed = urlparse(url)
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        if origin in self._seeded_origins or not parsed.netloc:
+            return
+        self._seeded_origins.add(origin)
+        try:
+            self._context.add_cookies([{"name": "reader-adult", "value": "1", "url": origin}])
+        except Exception:
+            pass
+
+    def fetch_html(self, url: str, scroll: bool = False) -> tuple[str, list[str]]:
+        static_html = ""
+        static_urls: list[str] = []
+        try:
+            data, _, _ = _fetch(url, self.timeout_ms / 1000.0)
+            static_html = data.decode("utf-8", errors="replace")
+            if scroll:
+                script_urls = _extract_chapter_script_urls(static_html, url)
+                if len([u for u in script_urls if "/pages/" in urlparse(u).path.lower()]) >= 2:
+                    return static_html, _absolute_urls(url, script_urls)
+                parser = ImageLinkParser()
+                parser.feed(static_html)
+                static_urls = _absolute_urls(url, script_urls + parser.urls)
+                if len(static_urls) >= 3:
+                    return static_html, static_urls
+            else:
+                series_probe = SeriesPageParser(url)
+                series_probe.feed(static_html)
+                if series_probe.chapters:
+                    parser = ImageLinkParser()
+                    parser.feed(static_html)
+                    return static_html, _absolute_urls(url, parser.urls)
+        except Exception:
+            pass
+
+        if self._page is None:
+            if static_html:
+                return static_html, static_urls
+            data, _, _ = _fetch(url, self.timeout_ms / 1000.0)
+            html = data.decode("utf-8", errors="replace")
+            parser = ImageLinkParser()
+            parser.feed(html)
+            script_urls = _extract_chapter_script_urls(html, url) if scroll else []
+            return html, _absolute_urls(url, script_urls + parser.urls)
+
+        self._ensure_adult_cookie(url)
+        self._page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
+        try:
+            self._page.wait_for_load_state("networkidle", timeout=min(self.timeout_ms, 5000))
+        except Exception:
+            pass
+
+        collected: list[str] = []
+        seen_dom: set[str] = set()
+
+        def collect_step() -> int:
+            added = 0
+            for item in self._page.evaluate(self._DOM_IMG_JS):
+                if item not in seen_dom:
+                    seen_dom.add(item)
+                    collected.append(item)
+                    added += 1
+            return added
+
+        collect_step()
+        if scroll:
+            last_height = -1
+            idle_ticks = 0
+            for _ in range(80):
+                height = self._page.evaluate("document.documentElement.scrollHeight")
+                self._page.evaluate("window.scrollBy(0, Math.max(window.innerHeight * 0.85, 800))")
+                self._page.wait_for_timeout(350)
+                added = collect_step()
+                at_bottom = self._page.evaluate(
+                    "window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 4"
+                )
+                if at_bottom and height == last_height and added == 0:
+                    idle_ticks += 1
+                    if idle_ticks >= 3:
+                        break
+                else:
+                    idle_ticks = 0
+                last_height = height
+            collect_step()
+
+        html = self._page.content()
+        if scroll:
+            script_urls = _extract_chapter_script_urls(html, url)
+            dom_abs = _absolute_urls(url, collected)
+            if script_urls and len(script_urls) >= len(dom_abs):
+                return html, _absolute_urls(url, script_urls + dom_abs)
+            return html, _absolute_urls(url, dom_abs + script_urls)
+
+        parser = ImageLinkParser()
+        parser.feed(html)
+        combined = _absolute_urls(url, collected + parser.urls)
+        return html, combined
+
+
+def _save_bytes_as_webp(data: bytes, dest_path: Path, source_url: str) -> bool:
+    if _is_excluded_asset(source_url) or _is_purple_db_logo(data, source_url):
+        return False
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if Path(urlparse(source_url).path).suffix.lower() == ".webp":
+        dest_path.write_bytes(data)
+        return True
+    try:
+        from io import BytesIO
+        from PIL import Image
+
+        with Image.open(BytesIO(data)) as img:
+            mode = "RGBA" if img.mode in ("RGBA", "LA", "P") else "RGB"
+            img.convert(mode).save(dest_path, "WEBP", quality=92)
+        return True
+    except Exception:
+        return False
+
+
+def _series_folder_has_content(folder: Path) -> bool:
+    if not folder.is_dir():
+        return False
+    return any(item.is_file() for item in folder.rglob("*"))
+
+
+def _find_existing_series_folder(output_root: Path, url: str) -> Path | None:
+    expected_prefix = _series_name_from_url(url).casefold()
+    for category in ("images", "manga-manhwa"):
+        base = output_root / category
+        if not base.is_dir():
+            continue
+        for candidate in base.rglob("*"):
+            if candidate.is_dir() and candidate.name.casefold().startswith(expected_prefix):
+                if _series_folder_has_content(candidate):
+                    return candidate
+    return None
+
+
+def _load_processed_map(output_root: Path) -> dict[str, Path | None]:
+    processed: dict[str, Path | None] = {}
+    for path in (output_root / "processed.txt", Path.cwd() / "processed.txt"):
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if "\t" in stripped:
+                url_part, dir_part = stripped.split("\t", 1)
+                norm_url = url_part.strip().rstrip("/")
+                folder = Path(dir_part.strip())
+                if norm_url and _series_folder_has_content(folder):
+                    processed[norm_url] = folder
+            else:
+                norm_url = stripped.rstrip("/")
+                if norm_url:
+                    existing = _find_existing_series_folder(output_root, norm_url)
+                    if existing is not None:
+                        processed[norm_url] = existing
+    return processed
+
+
+def _load_processed_urls(output_root: Path) -> set[str]:
+    return set(_load_processed_map(output_root).keys())
+
+
+def _remove_standard_chapter_artifacts(series_dir: Path, chapter_label: str) -> int:
+    """Remove previously downloaded standard PDFs/folders for chapter_label before replacing with uncensored."""
+    removed = 0
+    pdf_pattern = re.compile(
+        rf"^{re.escape(series_dir.name)}-{re.escape(chapter_label)}(?:_\d+)?\.pdf$",
+        re.IGNORECASE,
+    )
+    if series_dir.is_dir():
+        for item in list(series_dir.iterdir()):
+            if item.is_file() and pdf_pattern.fullmatch(item.name):
+                try:
+                    item.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+    ch_dir = series_dir / f"chapter-{chapter_label}"
+    if ch_dir.is_dir():
+        shutil.rmtree(ch_dir, ignore_errors=True)
+        removed += 1
+    manifest_file = _manifest_path(ch_dir)
+    if manifest_file.is_file():
+        try:
+            manifest_file.unlink()
+        except OSError:
+            pass
+    return removed
+
+
+def _append_processed_url(output_root: Path, url: str, series_dir: Path | None = None) -> None:
+    path = output_root / "processed.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    norm_url = url.strip().rstrip("/")
+    kept_lines: list[str] = []
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            existing_url = stripped.split("\t", 1)[0].strip().rstrip("/")
+            if existing_url != norm_url:
+                kept_lines.append(stripped)
+    entry = f"{url.strip()}\t{series_dir}" if series_dir else url.strip()
+    kept_lines.append(entry)
+    path.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+
+
+def _append_timestamped_log(output_root: Path, urls: list[str]) -> None:
+    output_root.mkdir(parents=True, exist_ok=True)
+    log_path = output_root / "log.txt"
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    with log_path.open("a", encoding="utf-8", newline="\n") as log_file:
+        for url in urls:
+            log_file.write(f"[{timestamp}] {url}\n")
+
+
+def _select_update_group(group_parent: Path) -> str:
+    group_parent.mkdir(parents=True, exist_ok=True)
+    existing = sorted(
+        (p.name for p in group_parent.iterdir() if p.is_dir()),
+        key=str.casefold,
+    )
+    print(f"\nGroup folders under {group_parent}:")
+    for idx, name in enumerate(existing, start=1):
+        print(f"  {idx}) {name}")
+    create_opt = len(existing) + 1
+    print(f"  {create_opt}) Create a new group folder")
+
+    def validate_choice(val: str) -> None:
+        if not val.isdigit() or not 1 <= int(val) <= create_opt:
+            raise ValueError(f"Choose 1 to {create_opt}")
+
+    choice = int(_prompt_validated("Choose a group folder", validate_choice, f"Enter 1 to {create_opt}."))
+    if choice <= len(existing):
+        return existing[choice - 1]
+    while True:
+        name = _prompt_validated(
+            "New group folder name",
+            _validate_folder_name,
+            "Enter one valid folder name without Windows-invalid characters.",
+        )
+        if name.casefold() in {item.casefold() for item in existing}:
+            print("That group already exists. Choose it from the list or enter another name.")
+            continue
+        (group_parent / name).mkdir(parents=True, exist_ok=True)
+        return name
+
+
+def _pdf_page_count(pdf_path: Path) -> int | None:
+    try:
+        from pypdf import PdfReader
+        return len(PdfReader(str(pdf_path)).pages)
+    except Exception:
+        return None
+
+
+def _find_chapter_pdf(series_dir: Path, chapter_label: str) -> Path | None:
+    if not series_dir.is_dir():
+        return None
+    base_label = re.sub(r"-uncensored$", "", chapter_label, flags=re.IGNORECASE)
+    pattern = re.compile(
+        rf"^{re.escape(series_dir.name)}-{re.escape(base_label)}(-uncensored)?(?:_(\d+))?\.pdf$",
+        re.IGNORECASE,
+    )
+    matches: list[tuple[int, int, Path]] = []
+    for path in series_dir.iterdir():
+        if path.is_file():
+            m = pattern.fullmatch(path.name)
+            if m:
+                is_unc_rank = 1 if m.group(1) else 0
+                matches.append((is_unc_rank, int(m.group(2) or 1), path))
+    if not matches:
+        return None
+    return max(matches, key=lambda item: (item[0], item[1]))[2]
+
+
+def _browse_txt_file(initial_dir: Path) -> str:
+    root = None
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        selected = filedialog.askopenfilename(
+            title="Choose URL list (.txt) file",
+            initialdir=str(initial_dir),
+            filetypes=[("Text files", "*.txt"), ("All files", "*.*")],
+        )
+        return selected
+    except Exception as error:
+        raise RuntimeError(f"Could not open the file picker: {error}") from error
+    finally:
+        if root is not None:
+            root.destroy()
+
+
+def _append_unique_urls_to_list_file(update_file: Path, urls: list[str]) -> int:
+    seen: set[str] = set()
+    cleaned_existing: list[str] = []
+    had_existing_dupes = False
+    if update_file.is_file():
+        for raw in update_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith("#"):
+                cleaned_existing.append(line)
+                continue
+            key = line.rstrip("/")
+            if key in seen:
+                had_existing_dupes = True
+                continue
+            seen.add(key)
+            cleaned_existing.append(line)
+
+    new_to_save: list[str] = []
+    for u in urls:
+        key = u.strip().rstrip("/")
+        if key and key not in seen:
+            seen.add(key)
+            new_to_save.append(u.strip())
+
+    if new_to_save or had_existing_dupes:
+        update_file.parent.mkdir(parents=True, exist_ok=True)
+        all_lines = cleaned_existing + new_to_save
+        update_file.write_text("\n".join(all_lines) + ("\n" if all_lines else ""), encoding="utf-8")
+    return len(new_to_save)
+
+
+def _prompt_or_load_url_list_file(update_file: Path, item_label: str) -> list[str]:
+    print(f"\nURL list file: {update_file}")
+    print(f"  1) Input URL(s) and save to {update_file.name}")
+    print(f"  2) Import from {update_file.name}")
+    print("  3) Import from another .txt file")
+    source_choice = _prompt_validated(
+        "Choose an option",
+        lambda v: (_ for _ in ()).throw(ValueError()) if v not in {"1", "2", "3"} else None,
+        "Enter 1, 2, or 3.",
+        "2" if update_file.is_file() else "1",
+    )
+
+    source_file = update_file
+    if source_choice == "1":
+        entered_urls: list[str] = []
+        entered_keys: set[str] = set()
+        while True:
+            if entered_urls:
+                raw_url = input(f"{item_label} URL {len(entered_urls) + 1} (press Enter to finish): ").strip()
+                if not raw_url:
+                    break
+                try:
+                    valid = _validated_http_url(raw_url)
+                except ValueError:
+                    print("Enter a full http:// or https:// URL. Try again.")
+                    continue
+            else:
+                valid = _prompt_validated(
+                    f"{item_label} URL 1",
+                    _validated_http_url,
+                    "Enter a full http:// or https:// URL.",
+                )
+            key = valid.rstrip("/")
+            if key in entered_keys:
+                print("Duplicate URL skipped.")
+            else:
+                entered_keys.add(key)
+                entered_urls.append(valid)
+        added = _append_unique_urls_to_list_file(update_file, entered_urls)
+        if added:
+            print(f"Saved {added} URL(s) to {update_file}.")
+        else:
+            print(f"URL(s) already present in {update_file}.")
+    elif source_choice == "3":
+        while True:
+            raw_path = input("Path to .txt file (type B to browse): ").strip()
+            if raw_path.lower() == "b":
+                try:
+                    picked = _browse_txt_file(update_file.parent if update_file.parent.exists() else Path.cwd())
+                except RuntimeError as error:
+                    print(f"{error} Enter a file path instead.")
+                    continue
+                if not picked:
+                    print("No file selected. Try again.")
+                    continue
+                raw_path = picked
+            candidate = Path(raw_path.strip('"')).expanduser()
+            if candidate.is_file():
+                source_file = candidate
+                break
+            print(f"File not found: {candidate}. Try again.")
+    elif not update_file.is_file():
+        print(f"\nNo file found at {update_file}.")
+        return []
+
+    raw_lines = [
+        line.strip()
+        for line in source_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    urls: list[str] = []
+    seen_urls: set[str] = set()
+    for line in raw_lines:
+        try:
+            valid = _validated_http_url(line)
+        except ValueError:
+            print(f"Skipping invalid URL in {source_file.name}: {line}")
+            continue
+        key = valid.rstrip("/")
+        if key not in seen_urls:
+            seen_urls.add(key)
+            urls.append(valid)
+
+    if source_choice == "3" and urls:
+        added = _append_unique_urls_to_list_file(update_file, urls)
+        if added:
+            print(f"Imported and saved {added} new URL(s) into {update_file.name}.")
+    elif source_choice == "2" and update_file.is_file():
+        _append_unique_urls_to_list_file(update_file, [])
+    return urls
+
+
+def _run_update_images_list(args: argparse.Namespace, output_root: Path, update_file: Path) -> None:
+    page_urls = _prompt_or_load_url_list_file(update_file, "Image Page")
+    if not page_urls:
+        print(f"\n{update_file.name} contains no valid URLs.")
+        return
+
+    processed_map = _load_processed_map(output_root)
+    pending_urls = [u for u in page_urls if u.rstrip("/") not in processed_map]
+    if not pending_urls:
+        print(f"\nAll URLs in {update_file.name} have already been processed (see processed.txt).")
+        return
+
+    print(f"\nFound {len(pending_urls)} new image URL(s) to configure (skipped {len(page_urls) - len(pending_urls)} already processed).")
+    configs: list[dict] = []
+    for idx, url in enumerate(pending_urls, start=1):
+        print(f"\n--- Image URL {idx}/{len(pending_urls)}: {url} ---")
+        print("Content rating:\n  1) SFW\n  2) NSFW")
+        rating_choice = _prompt_validated("Choose content rating", _validate_range_content, "Enter 1 or 2.")
+        rating = "SFW" if rating_choice == "1" else "NSFW"
+
+        group_parent = output_root / "images" / rating
+        group_name = _select_update_group(group_parent)
+        default_folder = _series_name_from_url(url)
+        folder_name = _prompt_validated(
+            "Folder name",
+            _validate_folder_name,
+            "Enter one valid folder name without Windows-invalid characters.",
+            default_folder,
+        )
+
+        print("\nMedia types:\n  1) Images\n  2) GIFs\n  3) Videos\n  4) All media")
+        media_choice = _prompt_validated(
+            "Choose media types",
+            _validate_extra_media_choice,
+            "Enter 1, 2, 3, a comma-separated combination, or 4 for all.",
+            "1",
+        )
+        selected_media = _media_selection(media_choice)
+        dest_dir = group_parent / group_name / folder_name
+        configs.append({
+            "url": url,
+            "rating": rating,
+            "group": group_name,
+            "folder": folder_name,
+            "media": selected_media,
+            "dest_dir": dest_dir,
+        })
+
+    print("\n=== Summary ===")
+    for idx, cfg in enumerate(configs, start=1):
+        print(f"  {idx}) {cfg['url']}")
+        print(f"     [{cfg['rating']}] Media: {', '.join(sorted(cfg['media']))} | Group: {cfg['group']}")
+        print(f"     -> {cfg['dest_dir']}")
+
+    print("\nReady to download all?\n  1) Yes\n  2) Cancel")
+    confirm = _prompt_validated("Confirm", _validate_range_content, "Enter 1 for Yes or 2 to Cancel.", "1")
+    if confirm != "1":
+        print("Cancelled.")
+        return
+
+    workers = args.workers if args.workers is not None else 12
+    use_browser = args.render if args.render is not None else True
+    with _Mode5Browser(args.timeout, use_browser=use_browser) as browser:
+        for idx, cfg in enumerate(configs, start=1):
+            page_url = cfg["url"]
+            dest_dir: Path = cfg["dest_dir"]
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            print(f"\n[{idx}/{len(configs)}] Scanning {page_url}")
+            try:
+                _, raw_found = browser.fetch_html(page_url, scroll=True)
+            except Exception as error:
+                print(f"  Failed to scan {page_url}: {error}")
+                continue
+            found_urls = [u for u in raw_found if not _looks_like_video(u) and not _is_excluded_asset(u)]
+            video_urls = [u for u in raw_found if _looks_like_video(u) and not _is_excluded_asset(u)]
+            gif_urls = [u for u in found_urls if _looks_like_gif(u)]
+            image_urls = [u for u in found_urls if not _looks_like_gif(u)]
+
+            jobs: list[tuple[str, str, Path]] = []
+            if "images" in cfg["media"]:
+                jobs.extend((u, page_url, dest_dir) for u in image_urls)
+            if "gifs" in cfg["media"]:
+                jobs.extend((u, page_url, dest_dir) for u in gif_urls)
+            if "videos" in cfg["media"]:
+                jobs.extend((u, page_url, dest_dir) for u in video_urls)
+            print(f"  Found {len(image_urls)} image(s), {len(gif_urls)} GIF(s), {len(video_urls)} video(s).")
+            saved, skipped, failed = download_images(jobs, args.timeout, workers)
+            _cleanup_excluded_files(dest_dir)
+            if failed == 0:
+                _append_processed_url(output_root, page_url, dest_dir)
+            _append_timestamped_log(output_root, [page_url])
+            print(f"  Done: saved {saved}, skipped {skipped}, failed {failed} -> {dest_dir}")
+
+
+def _run_update_file_mode(args: argparse.Namespace, list_kind: str = "manhwa") -> None:
+    mode_title = "Mode: URL List IMAGES" if list_kind == "images" else "Mode: URL List Manhwa - Manga"
+    _refresh_interactive_screen(mode_title)
+    output_text = args.output or _prompt_output_location()
+    output_root = Path(output_text).expanduser().resolve()
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    if list_kind == "images":
+        img_file = output_root / "URL List IMAGES.txt"
+        if not img_file.is_file() and (output_root / "URL List IMAGES").is_file():
+            img_file = output_root / "URL List IMAGES"
+        _run_update_images_list(args, output_root, img_file)
+        return
+
+    update_file = output_root / "URL List Manhwa - Manga.txt"
+    if not update_file.is_file() and (output_root / "URL List Manhwa - Manga").is_file():
+        update_file = output_root / "URL List Manhwa - Manga"
+
+    series_urls = _prompt_or_load_url_list_file(update_file, "Series")
+    if not series_urls:
+        print(f"\n{update_file.name} contains no valid URLs.")
+        return
+    deduped_existing = _dedupe_uncensored_vs_standard_pdfs(output_root)
+    if deduped_existing:
+        print(f"\nCleaned up {deduped_existing} existing standard PDF(s) that already had uncensored versions.")
+    processed_map = _load_processed_map(output_root)
+    pending_urls = [u for u in series_urls if u.rstrip("/") not in processed_map]
+    already_processed_urls = [u for u in series_urls if u.rstrip("/") in processed_map]
+
+    verify_existing = False
+    if already_processed_urls:
+        if pending_urls:
+            print(f"\nFound {len(pending_urls)} new URL(s) and {len(already_processed_urls)} already-processed URL(s).")
+            print("  1) Skip already-processed URL(s) (process new only)")
+            print("  2) Also verify already-processed PDFs for missing pages")
+            v_choice = _prompt_validated("Choose an option", _validate_range_content, "Enter 1 or 2.", "1")
+            verify_existing = v_choice == "2"
+        else:
+            print(f"\nAll {len(already_processed_urls)} URL(s) in update.txt are already in processed.txt.")
+            print("  1) Verify chapter PDFs & repair any missing pages")
+            print("  2) Exit")
+            v_choice = _prompt_validated("Choose an option", _validate_range_content, "Enter 1 or 2.", "1")
+            if v_choice != "1":
+                return
+            verify_existing = True
+
+    def validate_edition_choice(val: str) -> None:
+        if val not in {"1", "2", "3"}:
+            raise ValueError("Choose 1, 2, or 3")
+
+    configs: list[dict] = []
+    if verify_existing:
+        for url in already_processed_urls:
+            existing_dir = processed_map.get(url.rstrip("/"))
+            if existing_dir is not None:
+                configs.append({
+                    "url": url,
+                    "rating": "existing",
+                    "content_type": "existing",
+                    "manga_type": None,
+                    "status": "existing",
+                    "edition": "both",
+                    "group": existing_dir.parent.name,
+                    "series_dir": existing_dir,
+                    "verify_pages": True,
+                })
+
+    if pending_urls:
+        print(f"\nFound {len(pending_urls)} new series URL(s) to configure (skipped {len(already_processed_urls) if not verify_existing else 0} already processed).")
+    for idx, url in enumerate(pending_urls, start=1):
+        print(f"\n--- Series {idx}/{len(pending_urls)}: {url} ---")
+        print("Content rating:\n  1) SFW\n  2) NSFW")
+        rating_choice = _prompt_validated("Choose content rating", _validate_range_content, "Enter 1 or 2.")
+        rating = "SFW" if rating_choice == "1" else "NSFW"
+
+        print("Content type:\n  1) images\n  2) manga-manhwa")
+        type_choice = _prompt_validated("Choose content type", _validate_range_content, "Enter 1 or 2.")
+        content_type = "images" if type_choice == "1" else "manga-manhwa"
+
+        manga_type = None
+        if content_type == "manga-manhwa":
+            print("Manga type:\n  1) Manga\n  2) Manhwa")
+            mt_choice = _prompt_validated("Choose manga type", _validate_range_content, "Enter 1 or 2.")
+            manga_type = "Manga" if mt_choice == "1" else "Manhwa"
+
+        print("Series status:\n  1) Complete\n  2) On Going")
+        status_choice = _prompt_validated("Choose series status", _validate_manga_status, "Enter 1 or 2.")
+        status = "Complete" if status_choice == "1" else "On Going"
+
+        print("Edition:\n  1) Uncensored + Standard\n  2) Uncensored only\n  3) Standard only")
+        ed_choice = _prompt_validated("Choose edition", validate_edition_choice, "Enter 1, 2, or 3.", "1")
+        edition_mode = {"1": "both", "2": "uncensored", "3": "standard"}[ed_choice]
+
+        if content_type == "images":
+            group_parent = output_root / "images" / rating
+        else:
+            group_parent = output_root / "manga-manhwa" / rating / (manga_type or "Manga")
+        group_name = _select_update_group(group_parent)
+        series_title = _series_name_from_url(url)
+        series_dir = group_parent / group_name / f"{series_title} ({status})"
+
+        configs.append({
+            "url": url,
+            "rating": rating,
+            "content_type": content_type,
+            "manga_type": manga_type,
+            "status": status,
+            "edition": edition_mode,
+            "group": group_name,
+            "series_dir": series_dir,
+        })
+
+    print("\n=== Summary ===")
+    for idx, cfg in enumerate(configs, start=1):
+        kind = f"{cfg['content_type']} / {cfg['manga_type']}" if cfg["manga_type"] else cfg["content_type"]
+        print(f"  {idx}) {cfg['url']}")
+        print(f"     [{cfg['rating']}] {kind} | {cfg['status']} | Edition: {cfg['edition']} | Group: {cfg['group']}")
+        print(f"     -> {cfg['series_dir']}")
+
+    print("\nReady to download all?\n  1) Yes\n  2) Cancel")
+    confirm = _prompt_validated("Confirm", _validate_range_content, "Enter 1 for Yes or 2 to Cancel.", "1")
+    if confirm != "1":
+        print("Cancelled.")
+        return
+
+    workers = args.workers if args.workers is not None else 30
+    use_browser = args.render if args.render is not None else True
+
+    with _Mode5Browser(args.timeout, use_browser=use_browser) as browser:
+        for idx, cfg in enumerate(configs, start=1):
+            series_url = cfg["url"]
+            series_dir: Path = cfg["series_dir"]
+            series_dir.mkdir(parents=True, exist_ok=True)
+            print(f"\n[{idx}/{len(configs)}] Processing {series_url}")
+
+            try:
+                html, _ = browser.fetch_html(series_url, scroll=False)
+            except Exception as error:
+                print(f"  Failed to load series page: {error}")
+                continue
+
+            parser = SeriesPageParser(series_url)
+            parser.feed(html)
+
+            # 1. Cover image -> cover.webp
+            cover_src = parser.cover_url or (
+                urldefrag(urljoin(series_url, parser.og_image))[0] if parser.og_image else None
+            )
+            if cover_src:
+                try:
+                    c_data, _, _ = _fetch(cover_src, args.timeout, referer=series_url)
+                    if _save_bytes_as_webp(c_data, series_dir / "cover.webp", cover_src):
+                        print("  Saved cover.webp")
+                except Exception as error:
+                    print(f"  Could not download cover: {error}")
+
+            # 2. Synopsis -> story.txt
+            synopsis = "\n".join(parser.synopsis_parts).strip() or (parser.meta_description or "").strip()
+            if synopsis:
+                (series_dir / "story.txt").write_text(synopsis + "\n", encoding="utf-8")
+                print("  Saved story.txt")
+
+            # 3. Characters -> Characters/*.webp
+            if parser.characters:
+                chars_dir = series_dir / "Characters"
+                chars_dir.mkdir(parents=True, exist_ok=True)
+                saved_chars = 0
+                for c_idx, (char_url, char_name) in enumerate(parser.characters, start=1):
+                    try:
+                        ch_data, _, _ = _fetch(char_url, args.timeout, referer=series_url)
+                        base_name = _sanitize_filename(char_name or Path(urlparse(char_url).path).stem, f"character_{c_idx}")
+                        if _save_bytes_as_webp(ch_data, chars_dir / f"{base_name}.webp", char_url):
+                            saved_chars += 1
+                    except Exception:
+                        pass
+                print(f"  Saved {saved_chars} character image(s) in Characters/")
+
+            # 4. Chapter discovery based on chosen edition mode
+            edition_mode = cfg.get("edition", "both")
+            standard_chapters = dict(parser.chapters)
+            uncensored_chapters: dict[str, str] = {}
+            current_edition = next(
+                (val.lower() for key, val in parse_qsl(urlparse(series_url).query) if key.lower() == "edition"),
+                "standard",
+            )
+            if current_edition == "uncensored":
+                uncensored_chapters = standard_chapters
+                standard_chapters = {}
+                if edition_mode in {"both", "standard"} and parser.edition_urls.get("standard"):
+                    std_url = parser.edition_urls["standard"]
+                    try:
+                        std_html, _ = browser.fetch_html(std_url, scroll=False)
+                        std_parser = SeriesPageParser(std_url)
+                        std_parser.feed(std_html)
+                        standard_chapters = dict(std_parser.chapters)
+                    except Exception as error:
+                        print(f"  Could not load standard edition continuation: {error}")
+            elif edition_mode in {"both", "uncensored"} and parser.edition_urls.get("uncensored"):
+                unc_url = parser.edition_urls["uncensored"]
+                try:
+                    unc_html, _ = browser.fetch_html(unc_url, scroll=False)
+                    unc_parser = SeriesPageParser(unc_url)
+                    unc_parser.feed(unc_html)
+                    uncensored_chapters = dict(unc_parser.chapters)
+                except Exception as error:
+                    print(f"  Could not load uncensored edition: {error}")
+
+            unc_norms: set[str] = set()
+            if edition_mode == "standard":
+                chapters = sorted(standard_chapters.items(), key=lambda item: _chapter_sort_key(item[0]))
+            elif edition_mode == "uncensored":
+                for label, ch_url in uncensored_chapters.items():
+                    unc_norms.add(re.sub(r"-uncensored$", "", label, flags=re.IGNORECASE))
+                chapters = sorted(
+                    {re.sub(r"-uncensored$", "", k, flags=re.IGNORECASE): v for k, v in uncensored_chapters.items()}.items(),
+                    key=lambda item: _chapter_sort_key(item[0]),
+                )
+            elif uncensored_chapters:
+                merged_chapters: dict[str, str] = {}
+                for label, ch_url in standard_chapters.items():
+                    norm = re.sub(r"-uncensored$", "", label, flags=re.IGNORECASE)
+                    merged_chapters[norm] = ch_url
+                for label, ch_url in uncensored_chapters.items():
+                    norm = re.sub(r"-uncensored$", "", label, flags=re.IGNORECASE)
+                    merged_chapters[norm] = ch_url
+                    unc_norms.add(norm)
+                chapters = sorted(merged_chapters.items(), key=lambda item: _chapter_sort_key(item[0]))
+                std_cont = sum(1 for norm, _ in chapters if norm not in unc_norms)
+                print(f"  Using {len(unc_norms)} uncensored chapter(s) + {std_cont} standard continuation chapter(s).")
+            else:
+                chapters = sorted(standard_chapters.items(), key=lambda item: _chapter_sort_key(item[0]))
+
+            if not chapters:
+                print("  No chapter links in HTML; probing chapter URLs via parallel HEAD requests...")
+                chapters = _head_probe_chapters(series_url, args.timeout)
+
+            print(f"  Discovered {len(chapters)} chapter(s).")
+            excluded_urls = {u for u in (cover_src,) if u} | {u for u, _ in parser.characters}
+            chapter_folders: list[Path] = []
+            logged_urls = [series_url]
+
+            series_manifest = _read_manifest(series_dir)
+            done_uncensored = set(series_manifest.get("uncensored_chapters", []))
+            verify_pages = bool(cfg.get("verify_pages"))
+            has_incomplete_chapters = False
+
+            for ch_label, ch_url in chapters:
+                is_unc = ch_label in unc_norms
+                existing_pdf = _find_chapter_pdf(series_dir, ch_label)
+                if not verify_pages and is_unc and ch_label in done_uncensored and existing_pdf is not None:
+                    continue
+
+                logged_urls.append(ch_url)
+                tag = " [uncensored]" if is_unc else ""
+                print(f"  Scanning chapter-{ch_label}{tag}: {ch_url}")
+                try:
+                    _, ch_images = browser.fetch_html(ch_url, scroll=True)
+                except Exception as error:
+                    print(f"    Failed to scan chapter-{ch_label}: {error}")
+                    has_incomplete_chapters = True
+                    continue
+                ch_images = [
+                    u for u in ch_images
+                    if u not in excluded_urls and not _looks_like_video(u) and not _is_excluded_asset(u)
+                ]
+
+                if existing_pdf is not None and not (is_unc and ch_label not in done_uncensored):
+                    actual_pages = _pdf_page_count(existing_pdf)
+                    expected_pages = len(ch_images)
+                    if actual_pages is not None and actual_pages >= expected_pages and expected_pages > 0:
+                        print(f"    chapter-{ch_label}: OK ({actual_pages}/{expected_pages} pages)")
+                        continue
+                    print(
+                        f"    chapter-{ch_label}: incomplete PDF ({actual_pages}/{expected_pages} pages); "
+                        "re-downloading all pages..."
+                    )
+                    _remove_standard_chapter_artifacts(series_dir, ch_label)
+                elif is_unc:
+                    removed_old = _remove_standard_chapter_artifacts(series_dir, ch_label)
+                    if removed_old:
+                        print(f"  Removed standard chapter-{ch_label} to replace with uncensored.")
+
+                ch_dir = series_dir / (f"chapter-{ch_label}-uncensored" if is_unc else f"chapter-{ch_label}")
+                jobs = [(img_url, ch_url, ch_dir) for img_url in ch_images]
+                _, _, failed = download_images(jobs, args.timeout, min(workers, 12))
+                if failed > 0:
+                    print(f"  Retrying {failed} failed page(s) in chapter-{ch_label} with lower concurrency...")
+                    _, _, failed = download_images(jobs, args.timeout * 1.5, min(workers, 4))
+                if failed > 0:
+                    print(
+                        f"  WARNING: chapter-{ch_label} still has {failed} missing page(s); "
+                        "skipping PDF conversion so no incomplete PDF is created."
+                    )
+                    has_incomplete_chapters = True
+                else:
+                    chapter_folders.append(ch_dir)
+                    if is_unc:
+                        done_uncensored.add(ch_label)
+
+            if chapter_folders:
+                _convert_chapters_to_pdfs(chapter_folders, series_dir)
+                series_manifest["uncensored_chapters"] = sorted(done_uncensored, key=_chapter_sort_key)
+                _write_manifest(series_dir, series_manifest)
+
+            removed = _cleanup_excluded_files(series_dir)
+            if removed:
+                print(f"  Cleaned up {removed} excluded file(s) (.avif / logo).")
+
+            if not has_incomplete_chapters:
+                _append_processed_url(output_root, series_url, series_dir)
+                print(f"  Completed: {series_dir}")
+            else:
+                print(f"  Partially downloaded (some chapters had missing pages): {series_dir}")
+            _append_timestamped_log(output_root, logged_urls)
+
+
+def _discover_groups_and_series(output_root: Path) -> dict[Path, list[Path]]:
+    """Group downloaded series folders by their parent group directory."""
+    groups: dict[Path, list[Path]] = {}
+    if not output_root.is_dir():
+        return groups
+    seen_series: set[Path] = set()
+    for path in sorted(output_root.rglob("*"), key=lambda p: str(p).casefold()):
+        if not path.is_dir():
+            continue
+        if path.name.casefold() in {"characters", "images", "manga-manhwa", "chapter pdfs", "random images"}:
+            continue
+        if re.fullmatch(r"chapter-\d+(?:\.\d+)?(?:-uncensored)?", path.name, re.IGNORECASE):
+            continue
+        has_pdfs_or_meta = any(
+            child.is_file() and (child.suffix.lower() == ".pdf" or child.name.lower() in {"cover.webp", "story.txt"})
+            for child in path.iterdir()
+        )
+        if has_pdfs_or_meta and path not in seen_series:
+            seen_series.add(path)
+            groups.setdefault(path.parent, []).append(path)
+    return groups
+
+
+def _find_url_for_series_dir(output_root: Path, series_dir: Path, processed_map: dict[str, Path | None]) -> str | None:
+    resolved_target = os.path.normcase(str(series_dir.resolve()))
+    for url, mapped_dir in processed_map.items():
+        if mapped_dir is not None and os.path.normcase(str(mapped_dir.resolve())) == resolved_target:
+            return url
+    expected_prefix = re.sub(r"\s*\((?:Complete|On Going)\)\s*$", "", series_dir.name, flags=re.IGNORECASE).strip().casefold()
+    for url in processed_map:
+        if _series_name_from_url(url).casefold() == expected_prefix:
+            return url
+    log_path = output_root / "log.txt"
+    if log_path.is_file():
+        for line in reversed(log_path.read_text(encoding="utf-8", errors="replace").splitlines()):
+            m = re.search(r"https?://\S+", line)
+            if m:
+                candidate = m.group(0).rstrip("/")
+                if "/chapter-" not in candidate.lower() and _series_name_from_url(candidate).casefold() == expected_prefix:
+                    return candidate
+    return None
+
+
+def _run_check_mode(args: argparse.Namespace) -> None:
+    _refresh_interactive_screen("Mode: Check & repair PDFs")
+    output_text = args.output or _prompt_output_location()
+    output_root = Path(output_text).expanduser().resolve()
+    deduped = _dedupe_uncensored_vs_standard_pdfs(output_root)
+    if deduped:
+        print(f"\nCleaned up {deduped} standard PDF(s) superseded by uncensored versions.")
+
+    groups = _discover_groups_and_series(output_root)
+    if not groups:
+        print(f"\nNo downloaded series folders found under {output_root}.")
+        return
+
+    group_list = sorted(groups.keys(), key=lambda p: str(p).casefold())
+    print("\nSelect a group folder to check:")
+    for idx, grp in enumerate(group_list, start=1):
+        try:
+            rel = grp.relative_to(output_root)
+        except ValueError:
+            rel = grp
+        print(f"  {idx}) {rel} ({len(groups[grp])} series)")
+    all_groups_opt = len(group_list) + 1
+    print(f"  {all_groups_opt}) All groups")
+
+    def validate_grp(val: str) -> None:
+        if not val.isdigit() or not 1 <= int(val) <= all_groups_opt:
+            raise ValueError(f"Choose 1 to {all_groups_opt}")
+
+    grp_choice = int(_prompt_validated("Choose group", validate_grp, f"Enter 1 to {all_groups_opt}."))
+    if grp_choice == all_groups_opt:
+        selected_series = [s_dir for grp in group_list for s_dir in groups[grp]]
+    else:
+        chosen_grp = group_list[grp_choice - 1]
+        series_in_grp = sorted(groups[chosen_grp], key=lambda p: p.name.casefold())
+        print(f"\nManhwa / series in {chosen_grp.name}:")
+        for idx, s_dir in enumerate(series_in_grp, start=1):
+            print(f"  {idx}) {s_dir.name}")
+        all_series_opt = len(series_in_grp) + 1
+        print(f"  {all_series_opt}) All series in this group")
+
+        def validate_series(val: str) -> None:
+            if not val.isdigit() or not 1 <= int(val) <= all_series_opt:
+                raise ValueError(f"Choose 1 to {all_series_opt}")
+
+        s_choice = int(_prompt_validated("Choose series", validate_series, f"Enter 1 to {all_series_opt}."))
+        selected_series = series_in_grp if s_choice == all_series_opt else [series_in_grp[s_choice - 1]]
+
+    processed_map = _load_processed_map(output_root)
+    targets: list[tuple[Path, str]] = []
+    for s_dir in selected_series:
+        url = _find_url_for_series_dir(output_root, s_dir, processed_map)
+        if not url:
+            print(f"\nNo saved URL found for: {s_dir.name}")
+            url = _prompt_validated(
+                "Enter series URL (or press Ctrl+C to cancel)",
+                _validated_http_url,
+                "Enter a full http:// or https:// URL.",
+            )
+        targets.append((s_dir, url))
+
+    print("\nEdition to check for all selected series:")
+    print("  1) Check Uncensored + Standard (prefer uncensored, continue with standard)")
+    print("  2) Check Uncensored only")
+    print("  3) Check Standard only")
+    ed_choice = _prompt_validated(
+        "Choose edition to check",
+        lambda v: (_ for _ in ()).throw(ValueError()) if v not in {"1", "2", "3"} else None,
+        "Enter 1, 2, or 3.",
+        "1",
+    )
+    check_edition = {"1": "both", "2": "uncensored", "3": "standard"}[ed_choice]
+
+    workers = args.workers if args.workers is not None else 12
+    use_browser = args.render if args.render is not None else True
+
+    with _Mode5Browser(args.timeout, use_browser=use_browser) as browser:
+        for idx, (series_dir, series_url) in enumerate(targets, start=1):
+            print(f"\n[{idx}/{len(targets)}] Checking {series_dir.name} ({series_url})")
+            try:
+                html, _ = browser.fetch_html(series_url, scroll=False)
+            except Exception as error:
+                print(f"  Failed to load series page: {error}")
+                continue
+            parser = SeriesPageParser(series_url)
+            parser.feed(html)
+
+            standard_chapters = dict(parser.chapters)
+            uncensored_chapters: dict[str, str] = {}
+            current_edition = next(
+                (val.lower() for key, val in parse_qsl(urlparse(series_url).query) if key.lower() == "edition"),
+                "standard",
+            )
+            if current_edition == "uncensored":
+                uncensored_chapters = standard_chapters
+                standard_chapters = {}
+                if parser.edition_urls.get("standard"):
+                    try:
+                        std_html, _ = browser.fetch_html(parser.edition_urls["standard"], scroll=False)
+                        std_parser = SeriesPageParser(parser.edition_urls["standard"])
+                        std_parser.feed(std_html)
+                        standard_chapters = dict(std_parser.chapters)
+                    except Exception:
+                        pass
+            elif parser.edition_urls.get("uncensored"):
+                try:
+                    unc_html, _ = browser.fetch_html(parser.edition_urls["uncensored"], scroll=False)
+                    unc_parser = SeriesPageParser(parser.edition_urls["uncensored"])
+                    unc_parser.feed(unc_html)
+                    uncensored_chapters = dict(unc_parser.chapters)
+                except Exception:
+                    pass
+
+            unc_norms: set[str] = set()
+            merged: dict[str, str] = {}
+            if check_edition in {"both", "standard"}:
+                for label, ch_url in standard_chapters.items():
+                    merged[re.sub(r"-uncensored$", "", label, flags=re.IGNORECASE)] = ch_url
+            if check_edition in {"both", "uncensored"}:
+                for label, ch_url in uncensored_chapters.items():
+                    norm = re.sub(r"-uncensored$", "", label, flags=re.IGNORECASE)
+                    merged[norm] = ch_url
+                    unc_norms.add(norm)
+            chapters = sorted(merged.items(), key=lambda item: _chapter_sort_key(item[0]))
+            if not chapters:
+                chapters = _head_probe_chapters(series_url, args.timeout)
+
+            cover_src = parser.cover_url or (
+                urldefrag(urljoin(series_url, parser.og_image))[0] if parser.og_image else None
+            )
+            excluded_urls = {u for u in (cover_src,) if u} | {u for u, _ in parser.characters}
+
+            broken: list[tuple[str, str, list[str], int | None, int]] = []
+            all_chapters_data: list[tuple[str, str, list[str]]] = []
+            for ch_label, ch_url in chapters:
+                is_unc = ch_label in unc_norms
+                ed_tag = "[Uncensored]" if is_unc else "[Standard]"
+                try:
+                    _, ch_images = browser.fetch_html(ch_url, scroll=True)
+                except Exception as error:
+                    print(f"  chapter-{ch_label} {ed_tag}: scan error ({error})")
+                    continue
+                ch_images = [
+                    u for u in ch_images
+                    if u not in excluded_urls and not _looks_like_video(u) and not _is_excluded_asset(u)
+                ]
+                all_chapters_data.append((ch_label, ch_url, ch_images))
+                existing_pdf = _find_chapter_pdf(series_dir, ch_label)
+                actual = _pdf_page_count(existing_pdf) if existing_pdf else 0
+                expected = len(ch_images)
+                needs_unc_upgrade = is_unc and existing_pdf is not None and "-uncensored" not in existing_pdf.name.lower()
+                if existing_pdf is None or actual is None or actual < expected or needs_unc_upgrade:
+                    if existing_pdf is None:
+                        status_str = "MISSING"
+                    elif needs_unc_upgrade:
+                        status_str = f"STANDARD ({actual}/{expected}) -> Uncensored available"
+                    else:
+                        status_str = f"INCOMPLETE ({actual}/{expected})"
+                    print(f"  chapter-{ch_label} {ed_tag}: {status_str}")
+                    broken.append((ch_label, ch_url, ch_images, actual, expected))
+                else:
+                    print(f"  chapter-{ch_label} {ed_tag}: OK ({actual}/{expected})")
+
+            to_download: list[tuple[str, str, list[str]]] = []
+            if broken:
+                print(f"\nFound {len(broken)} missing/incomplete chapter(s) in {series_dir.name}.")
+                print("  1) Download & repair missing/incomplete chapter(s)")
+                print("  2) Re-download ALL chapters in this series")
+                print("  3) Skip")
+                act = _prompt_validated(
+                    "Choose an option",
+                    lambda v: (_ for _ in ()).throw(ValueError()) if v not in {"1", "2", "3"} else None,
+                    "Enter 1, 2, or 3.",
+                    "1",
+                )
+                if act == "1":
+                    to_download = [(lbl, u, imgs) for lbl, u, imgs, _, _ in broken]
+                elif act == "2":
+                    to_download = all_chapters_data
+            else:
+                print(f"\nAll {len(all_chapters_data)} chapter PDF(s) in {series_dir.name} are complete!")
+                print("  1) Done (keep existing)")
+                print("  2) Re-download ALL chapters again anyway")
+                act = _prompt_validated("Choose an option", _validate_range_content, "Enter 1 or 2.", "1")
+                if act == "2":
+                    to_download = all_chapters_data
+
+            if not to_download:
+                continue
+
+            chapter_folders: list[Path] = []
+            has_incomplete = False
+            for ch_label, ch_url, ch_images in to_download:
+                is_unc = ch_label in unc_norms
+                _remove_standard_chapter_artifacts(series_dir, ch_label)
+                ch_dir = series_dir / (f"chapter-{ch_label}-uncensored" if is_unc else f"chapter-{ch_label}")
+                jobs = [(img_url, ch_url, ch_dir) for img_url in ch_images]
+                _, _, failed = download_images(jobs, args.timeout, min(workers, 12))
+                if failed > 0:
+                    print(f"  Retrying {failed} failed page(s) in chapter-{ch_label}...")
+                    _, _, failed = download_images(jobs, args.timeout * 1.5, min(workers, 4))
+                if failed > 0:
+                    print(f"  WARNING: chapter-{ch_label} still missing {failed} page(s); PDF not built.")
+                    has_incomplete = True
+                else:
+                    chapter_folders.append(ch_dir)
+
+            if chapter_folders:
+                _convert_chapters_to_pdfs(chapter_folders, series_dir)
+            _cleanup_excluded_files(series_dir)
+            if not has_incomplete:
+                _append_processed_url(output_root, series_url, series_dir)
+                print(f"  Finished checking/repairing: {series_dir}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1548,13 +3318,16 @@ def _run_main() -> int:
                 )
             print()
 
+        resolved = _resolve_inputs(
+            args, preview_scan if args.url is None else None
+        )
+        if resolved is None:
+            return 0
         (
             page_urls, selected_media, folder_name, output_root, max_scrolls, workers,
             interactive, manga_category, range_category, url_folder_names,
             url_group_name,
-        ) = _resolve_inputs(
-            args, preview_scan if args.url is None else None
-        )
+        ) = resolved
         render = args.render if args.render is not None else interactive
         if url_folder_names:
             main_folder = output_root / url_group_name if url_group_name else output_root
