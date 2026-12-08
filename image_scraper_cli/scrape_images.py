@@ -732,9 +732,7 @@ def _convert_chapters_to_pdfs(chapter_folders: list[Path], output_folder: Path) 
         output_folder.mkdir(parents=True, exist_ok=True)
         versions = pdf_versions(pdf_stem)
         previous_pdf = versions[-1][1] if versions else None
-        next_version = versions[-1][0] + 1 if versions else 1
-        output_name = f"{pdf_stem}{f'_{next_version}' if next_version > 1 else ''}.pdf"
-        output_pdf = output_folder / output_name
+        output_pdf = output_folder / f"{pdf_stem}.pdf"
         pending_pdf = chapter_folder / f".{pdf_stem}.pending.pdf"
         try:
             pages[0].save(
@@ -762,8 +760,14 @@ def _convert_chapters_to_pdfs(chapter_folders: list[Path], output_folder: Path) 
                 finally:
                     writer.close()
                 os.replace(merged_pdf, output_pdf)
+                for _, old_ver_pdf in versions:
+                    if old_ver_pdf != output_pdf and old_ver_pdf.exists():
+                        try:
+                            old_ver_pdf.unlink()
+                        except OSError:
+                            pass
                 pending_pdf.unlink()
-                print(f"Created PDF: {output_pdf.name} (includes previous pages and {len(pages)} new page(s))")
+                print(f"Updated PDF: {output_pdf.name} (includes previous pages and {len(pages)} new page(s))")
             else:
                 os.replace(pending_pdf, output_pdf)
                 print(f"Created PDF: {output_pdf.name} ({len(pages)} page(s))")
@@ -1404,6 +1408,7 @@ def _check_output_scrapping_on_startup() -> str:
 
 
 def _run_create_compiler_mode() -> None:
+    import importlib.util
     import py_compile
     import subprocess
 
@@ -1414,7 +1419,13 @@ def _run_create_compiler_mode() -> None:
     if legacy_pycache.is_dir():
         shutil.rmtree(legacy_pycache, ignore_errors=True)
 
-    _refresh_interactive_screen("Mode: Create Compiler", f"Target folder: {program_dir}")
+    has_pyinstaller = importlib.util.find_spec("PyInstaller") is not None
+    pyi_status = "Installed" if has_pyinstaller else "Not installed (python -m pip install pyinstaller)"
+    _refresh_interactive_screen(
+        "Mode: Create Compiler",
+        f"Target folder: {program_dir}",
+        f"PyInstaller: {pyi_status}",
+    )
     print("Compiler options (output inside Program/):")
     print("  1) Compile Python bytecode -> Program/SCRAP_MANHWA.pyc")
     print("  2) Build standalone executable -> Program/SCRAP_MANHWA.exe (PyInstaller)")
@@ -1433,6 +1444,34 @@ def _run_create_compiler_mode() -> None:
         print(f"\nCreated compiled bytecode: {target_pyc}")
         return
 
+    if not has_pyinstaller:
+        print("\nPyInstaller is not installed. Command needed:")
+        print("  python -m pip install pyinstaller")
+        print("\nWould you like me to install PyInstaller for you now?")
+        print("  1) Yes, install PyInstaller now")
+        print("  2) No, compile bytecode (Program/SCRAP_MANHWA.pyc) instead")
+        print("  3) Cancel")
+        inst_choice = _prompt_validated(
+            "Choose an option",
+            lambda v: (_ for _ in ()).throw(ValueError()) if v not in {"1", "2", "3"} else None,
+            "Enter 1, 2, or 3.",
+            "1",
+        )
+        if inst_choice == "3":
+            return
+        if inst_choice == "2":
+            target_pyc = program_dir / "SCRAP_MANHWA.pyc"
+            py_compile.compile(str(script_path), cfile=str(target_pyc), doraise=True)
+            print(f"\nCreated compiled bytecode: {target_pyc}")
+            return
+        print("\nRunning: python -m pip install pyinstaller ...")
+        pip_result = subprocess.run([sys.executable, "-m", "pip", "install", "pyinstaller"], check=False)
+        if pip_result.returncode != 0 or importlib.util.find_spec("PyInstaller") is None:
+            print("\nCould not install PyInstaller automatically.")
+            print("Please run manually: python -m pip install pyinstaller")
+            return
+        print("PyInstaller installed successfully!")
+
     print("\nBuilding standalone executable with PyInstaller...")
     cmd = [
         sys.executable, "-m", "PyInstaller",
@@ -1447,11 +1486,7 @@ def _run_create_compiler_mode() -> None:
     if result.returncode == 0:
         print(f"\nCreated standalone executable in: {program_dir / 'SCRAP_MANHWA.exe'}")
     else:
-        print(
-            "\nPyInstaller build failed or PyInstaller is not installed. "
-            "Install it with: python -m pip install pyinstaller"
-        )
-        print("Falling back to bytecode compilation...")
+        print("\nPyInstaller build failed. Falling back to bytecode compilation...")
         target_pyc = program_dir / "SCRAP_MANHWA.pyc"
         py_compile.compile(str(script_path), cfile=str(target_pyc), doraise=True)
         print(f"Created compiled bytecode: {target_pyc}")
@@ -2406,40 +2441,63 @@ def _series_folder_has_content(folder: Path) -> bool:
     return any(item.is_file() for item in folder.rglob("*"))
 
 
+def _normalize_alnum(value: str) -> str:
+    stripped = re.sub(r"\s*\((?:Complete|On Going)\)\s*$", "", value, flags=re.IGNORECASE)
+    return re.sub(r"[^a-z0-9]+", "", stripped.casefold())
+
+
 def _find_existing_series_folder(output_root: Path, url: str) -> Path | None:
-    expected_prefix = _series_name_from_url(url).casefold()
-    for category in ("images", "manga-manhwa"):
-        base = output_root / category
-        if not base.is_dir():
+    if not output_root.is_dir():
+        return None
+    expected_key = _normalize_alnum(_series_name_from_url(url))
+    if not expected_key:
+        return None
+    skip_names = {"characters", "images", "manga-manhwa", "chapter pdfs", "random images"}
+    for candidate in output_root.rglob("*"):
+        if not candidate.is_dir():
             continue
-        for candidate in base.rglob("*"):
-            if candidate.is_dir() and candidate.name.casefold().startswith(expected_prefix):
-                if _series_folder_has_content(candidate):
-                    return candidate
+        if candidate.name.casefold() in skip_names:
+            continue
+        if re.fullmatch(r"chapter-\d+(?:\.\d+)?(?:-uncensored)?", candidate.name, re.IGNORECASE):
+            continue
+        if _normalize_alnum(candidate.name) == expected_key and _series_folder_has_content(candidate):
+            return candidate
     return None
+
+
+def _is_inside_root(folder: Path, output_root: Path) -> bool:
+    try:
+        return folder.expanduser().resolve().is_relative_to(output_root.expanduser().resolve())
+    except (OSError, ValueError):
+        return False
 
 
 def _load_processed_map(output_root: Path) -> dict[str, Path | None]:
     processed: dict[str, Path | None] = {}
-    for path in (output_root / "processed.txt", Path.cwd() / "processed.txt"):
-        if not path.is_file():
+    proc_file = output_root / "processed.txt"
+    if not proc_file.is_file():
+        return processed
+    for line in proc_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped:
             continue
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if "\t" in stripped:
-                url_part, dir_part = stripped.split("\t", 1)
-                norm_url = url_part.strip().rstrip("/")
-                folder = Path(dir_part.strip())
-                if norm_url and _series_folder_has_content(folder):
+        if "\t" in stripped:
+            url_part, dir_part = stripped.split("\t", 1)
+            norm_url = url_part.strip().rstrip("/")
+            folder = Path(dir_part.strip())
+            if norm_url:
+                if _is_inside_root(folder, output_root) and _series_folder_has_content(folder):
                     processed[norm_url] = folder
-            else:
-                norm_url = stripped.rstrip("/")
-                if norm_url:
+                else:
                     existing = _find_existing_series_folder(output_root, norm_url)
                     if existing is not None:
                         processed[norm_url] = existing
+        else:
+            norm_url = stripped.rstrip("/")
+            if norm_url:
+                existing = _find_existing_series_folder(output_root, norm_url)
+                if existing is not None:
+                    processed[norm_url] = existing
     return processed
 
 
@@ -2829,19 +2887,26 @@ def _run_update_file_mode(args: argparse.Namespace, list_kind: str = "manhwa") -
     if deduped_existing:
         print(f"\nCleaned up {deduped_existing} existing standard PDF(s) that already had uncensored versions.")
     processed_map = _load_processed_map(output_root)
+    for u in series_urls:
+        norm_u = u.rstrip("/")
+        if norm_u not in processed_map:
+            existing_inside = _find_existing_series_folder(output_root, u)
+            if existing_inside is not None:
+                processed_map[norm_u] = existing_inside
+                _append_processed_url(output_root, u, existing_inside)
     pending_urls = [u for u in series_urls if u.rstrip("/") not in processed_map]
     already_processed_urls = [u for u in series_urls if u.rstrip("/") in processed_map]
 
     verify_existing = False
     if already_processed_urls:
         if pending_urls:
-            print(f"\nFound {len(pending_urls)} new URL(s) and {len(already_processed_urls)} already-processed URL(s).")
-            print("  1) Skip already-processed URL(s) (process new only)")
-            print("  2) Also verify already-processed PDFs for missing pages")
+            print(f"\nFound {len(pending_urls)} new URL(s) and {len(already_processed_urls)} already inside {output_root.name}.")
+            print("  1) Skip already-downloaded URL(s) (process new only)")
+            print("  2) Also verify already-downloaded PDFs for missing pages")
             v_choice = _prompt_validated("Choose an option", _validate_range_content, "Enter 1 or 2.", "1")
             verify_existing = v_choice == "2"
         else:
-            print(f"\nAll {len(already_processed_urls)} URL(s) in update.txt are already in processed.txt.")
+            print(f"\nAll {len(already_processed_urls)} URL(s) already have content inside {output_root}.")
             print("  1) Verify chapter PDFs & repair any missing pages")
             print("  2) Exit")
             v_choice = _prompt_validated("Choose an option", _validate_range_content, "Enter 1 or 2.", "1")
@@ -2891,10 +2956,7 @@ def _run_update_file_mode(args: argparse.Namespace, list_kind: str = "manhwa") -
         print("Series status:\n  1) Complete\n  2) On Going")
         status_choice = _prompt_validated("Choose series status", _validate_manga_status, "Enter 1 or 2.")
         status = "Complete" if status_choice == "1" else "On Going"
-
-        print("Edition:\n  1) Uncensored + Standard\n  2) Uncensored only\n  3) Standard only")
-        ed_choice = _prompt_validated("Choose edition", validate_edition_choice, "Enter 1, 2, or 3.", "1")
-        edition_mode = {"1": "both", "2": "uncensored", "3": "standard"}[ed_choice]
+        edition_mode = "both"
 
         if content_type == "images":
             group_parent = output_root / "images" / rating
@@ -3222,18 +3284,7 @@ def _run_check_mode(args: argparse.Namespace) -> None:
             )
         targets.append((s_dir, url))
 
-    print("\nEdition to check for all selected series:")
-    print("  1) Check Uncensored + Standard (prefer uncensored, continue with standard)")
-    print("  2) Check Uncensored only")
-    print("  3) Check Standard only")
-    ed_choice = _prompt_validated(
-        "Choose edition to check",
-        lambda v: (_ for _ in ()).throw(ValueError()) if v not in {"1", "2", "3"} else None,
-        "Enter 1, 2, or 3.",
-        "1",
-    )
-    check_edition = {"1": "both", "2": "uncensored", "3": "standard"}[ed_choice]
-
+    check_edition = "both"
     workers = args.workers if args.workers is not None else 12
     use_browser = args.render if args.render is not None else True
 
