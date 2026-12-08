@@ -219,10 +219,11 @@ def _cleanup_excluded_files(root: Path) -> int:
 
 
 def _validated_http_url(value: str) -> str:
-    parsed = urlparse(value.strip())
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", value).strip()
+    parsed = urlparse(cleaned)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError("URL must start with http:// or https://")
-    return value.strip()
+    return cleaned
 
 
 def _resolve_page_url(value: str, base_url: str | None = None) -> str:
@@ -1007,6 +1008,7 @@ def download_images(
     jobs: list[tuple[str, str, Path]],
     timeout: float,
     workers: int,
+    deduplicate_content: bool = True,
 ) -> tuple[int, int, int]:
     """Download media jobs concurrently and report progress with an ETA."""
     if not jobs:
@@ -1086,7 +1088,7 @@ def download_images(
                 else:
                     filename = _filename_for(image_url, content_type, disposition)
                     digest = hashlib.sha256(data).hexdigest()
-                    duplicate_path = known_digests[destination].get(digest)
+                    duplicate_path = known_digests[destination].get(digest) if deduplicate_content else None
                     if duplicate_path:
                         manifests[destination]["urls"][image_url] = {
                             "filename": duplicate_path.name,
@@ -1100,7 +1102,7 @@ def download_images(
                         target = destination / filename
                         suffix = 2
                         while target.exists():
-                            if _file_digest(target) == digest:
+                            if deduplicate_content and _file_digest(target) == digest:
                                 skipped_duplicates += 1
                                 manifests[destination]["urls"][image_url] = {
                                     "filename": target.name,
@@ -2124,20 +2126,22 @@ def _collect_paginated_chapters(
 
 
 def _head_url_exists(url: str, timeout: float) -> bool:
+    import http.client
+
     headers = {"User-Agent": USER_AGENT, "Cookie": "reader-adult=1"}
     for method in ("HEAD", "GET"):
         req_headers = dict(headers)
         if method == "GET":
             req_headers["Range"] = "bytes=0-0"
-        request = Request(url, headers=req_headers, method=method)
         try:
+            request = Request(url, headers=req_headers, method=method)
             with urlopen(request, timeout=timeout) as resp:
                 return 200 <= resp.status < 400
         except HTTPError as error:
             if method == "HEAD" and error.code == 405:
                 continue
             return False
-        except (URLError, TimeoutError, OSError):
+        except (URLError, TimeoutError, OSError, http.client.HTTPException, ValueError):
             return False
     return False
 
@@ -2642,13 +2646,25 @@ def _browse_txt_file(initial_dir: Path) -> str:
             root.destroy()
 
 
+def _read_text_clean(path: Path) -> str:
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = raw.decode("utf-16", errors="replace")
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    return text.replace("\x00", "")
+
+
 def _append_unique_urls_to_list_file(update_file: Path, urls: list[str]) -> int:
     seen: set[str] = set()
     cleaned_existing: list[str] = []
     had_existing_dupes = False
     if update_file.is_file():
-        for raw in update_file.read_text(encoding="utf-8", errors="replace").splitlines():
-            line = raw.strip()
+        raw_text = update_file.read_bytes()
+        if b"\x00" in raw_text:
+            had_existing_dupes = True
+        for raw in _read_text_clean(update_file).splitlines():
+            line = re.sub(r"[\x00-\x1f\x7f]+", "", raw).strip()
             if not line:
                 continue
             if line.startswith("#"):
@@ -2741,8 +2757,8 @@ def _prompt_or_load_url_list_file(update_file: Path, item_label: str) -> list[st
         return []
 
     raw_lines = [
-        line.strip()
-        for line in source_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        re.sub(r"[\x00-\x1f\x7f]+", "", line).strip()
+        for line in _read_text_clean(source_file).splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
     urls: list[str] = []
@@ -2861,6 +2877,38 @@ def _run_update_images_list(args: argparse.Namespace, output_root: Path, update_
             print(f"  Done: saved {saved}, skipped {skipped}, failed {failed} -> {dest_dir}")
 
 
+def _select_pending_url_range(pending_urls: list[str], skipped_count: int, root_name: str) -> list[str]:
+    total = len(pending_urls)
+    print(f"\nURLs not downloaded yet: {total} (already inside {root_name}: {skipped_count})")
+    if total <= 1:
+        return pending_urls
+
+    for idx, url in enumerate(pending_urls, start=1):
+        print(f"  {idx}) {url}")
+
+    print(f"\nDownload scope ({total} URL(s) pending):")
+    print(f"  1) Download all {total} URL(s)")
+    print("  2) Choose a range ID (e.g. 1-10 or single ID like 5)")
+    scope = _prompt_validated("Choose an option", _validate_range_content, "Enter 1 or 2.", "1")
+    if scope == "1":
+        return pending_urls
+
+    while True:
+        raw = input(f"Enter range ID (1-{total}, e.g. 1-5 or 3): ").strip()
+        m = re.fullmatch(r"(\d+)(?:\s*[-:]\s*(\d+))?", raw)
+        if not m:
+            print(f"Enter a number or range between 1 and {total} (for example: 1-10). Try again.")
+            continue
+        start_id = int(m.group(1))
+        end_id = int(m.group(2) or start_id)
+        if not (1 <= start_id <= end_id <= total):
+            print(f"Range must be within 1 to {total} with start <= end. Try again.")
+            continue
+        selected = pending_urls[start_id - 1 : end_id]
+        print(f"Selected {len(selected)} URL(s) (IDs {start_id} to {end_id}).")
+        return selected
+
+
 def _run_update_file_mode(args: argparse.Namespace, list_kind: str = "manhwa") -> None:
     mode_title = "Mode: URL List IMAGES" if list_kind == "images" else "Mode: URL List Manhwa - Manga"
     _refresh_interactive_screen(mode_title)
@@ -2897,46 +2945,15 @@ def _run_update_file_mode(args: argparse.Namespace, list_kind: str = "manhwa") -
     pending_urls = [u for u in series_urls if u.rstrip("/") not in processed_map]
     already_processed_urls = [u for u in series_urls if u.rstrip("/") in processed_map]
 
-    verify_existing = False
-    if already_processed_urls:
-        if pending_urls:
-            print(f"\nFound {len(pending_urls)} new URL(s) and {len(already_processed_urls)} already inside {output_root.name}.")
-            print("  1) Skip already-downloaded URL(s) (process new only)")
-            print("  2) Also verify already-downloaded PDFs for missing pages")
-            v_choice = _prompt_validated("Choose an option", _validate_range_content, "Enter 1 or 2.", "1")
-            verify_existing = v_choice == "2"
-        else:
-            print(f"\nAll {len(already_processed_urls)} URL(s) already have content inside {output_root}.")
-            print("  1) Verify chapter PDFs & repair any missing pages")
-            print("  2) Exit")
-            v_choice = _prompt_validated("Choose an option", _validate_range_content, "Enter 1 or 2.", "1")
-            if v_choice != "1":
-                return
-            verify_existing = True
+    if not pending_urls:
+        print(
+            f"\nURLs not downloaded yet: 0 (already inside {output_root}: {len(already_processed_urls)}). "
+            "(Use Mode 7 to check & repair PDFs.)"
+        )
+        return
 
-    def validate_edition_choice(val: str) -> None:
-        if val not in {"1", "2", "3"}:
-            raise ValueError("Choose 1, 2, or 3")
-
+    pending_urls = _select_pending_url_range(pending_urls, len(already_processed_urls), output_root.name)
     configs: list[dict] = []
-    if verify_existing:
-        for url in already_processed_urls:
-            existing_dir = processed_map.get(url.rstrip("/"))
-            if existing_dir is not None:
-                configs.append({
-                    "url": url,
-                    "rating": "existing",
-                    "content_type": "existing",
-                    "manga_type": None,
-                    "status": "existing",
-                    "edition": "both",
-                    "group": existing_dir.parent.name,
-                    "series_dir": existing_dir,
-                    "verify_pages": True,
-                })
-
-    if pending_urls:
-        print(f"\nFound {len(pending_urls)} new series URL(s) to configure (skipped {len(already_processed_urls) if not verify_existing else 0} already processed).")
     for idx, url in enumerate(pending_urls, start=1):
         print(f"\n--- Series {idx}/{len(pending_urls)}: {url} ---")
         print("Content rating:\n  1) SFW\n  2) NSFW")
@@ -3149,10 +3166,10 @@ def _run_update_file_mode(args: argparse.Namespace, list_kind: str = "manhwa") -
 
                 ch_dir = series_dir / (f"chapter-{ch_label}-uncensored" if is_unc else f"chapter-{ch_label}")
                 jobs = [(img_url, ch_url, ch_dir) for img_url in ch_images]
-                _, _, failed = download_images(jobs, args.timeout, min(workers, 12))
+                _, _, failed = download_images(jobs, args.timeout, min(workers, 12), deduplicate_content=False)
                 if failed > 0:
                     print(f"  Retrying {failed} failed page(s) in chapter-{ch_label} with lower concurrency...")
-                    _, _, failed = download_images(jobs, args.timeout * 1.5, min(workers, 4))
+                    _, _, failed = download_images(jobs, args.timeout * 1.5, min(workers, 4), deduplicate_content=False)
                 if failed > 0:
                     print(
                         f"  WARNING: chapter-{ch_label} still has {failed} missing page(s); "
@@ -3224,6 +3241,27 @@ def _find_url_for_series_dir(output_root: Path, series_dir: Path, processed_map:
     return None
 
 
+def _fast_scan_chapter_images(
+    ch_url: str,
+    timeout: float,
+    excluded_urls: set[str],
+) -> list[str] | None:
+    """Fast SSR scan for chapter page URLs; returns None if browser fallback is needed."""
+    try:
+        data, _, _ = _fetch(ch_url, timeout, retries=2)
+        html = data.decode("utf-8", errors="replace")
+        script_urls = _extract_chapter_script_urls(html, ch_url)
+        if len([u for u in script_urls if "/pages/" in urlparse(u).path.lower()]) >= 2:
+            abs_urls = _absolute_urls(ch_url, script_urls)
+            return [
+                u for u in abs_urls
+                if u not in excluded_urls and not _looks_like_video(u) and not _is_excluded_asset(u)
+            ]
+    except Exception:
+        pass
+    return None
+
+
 def _run_check_mode(args: argparse.Namespace) -> None:
     _refresh_interactive_screen("Mode: Check & repair PDFs")
     output_text = args.output or _prompt_output_location()
@@ -3272,33 +3310,64 @@ def _run_check_mode(args: argparse.Namespace) -> None:
         selected_series = series_in_grp if s_choice == all_series_opt else [series_in_grp[s_choice - 1]]
 
     processed_map = _load_processed_map(output_root)
-    targets: list[tuple[Path, str]] = []
-    for s_dir in selected_series:
-        url = _find_url_for_series_dir(output_root, s_dir, processed_map)
-        if not url:
-            print(f"\nNo saved URL found for: {s_dir.name}")
-            url = _prompt_validated(
-                "Enter series URL (or press Ctrl+C to cancel)",
-                _validated_http_url,
-                "Enter a full http:// or https:// URL.",
-            )
-        targets.append((s_dir, url))
-
-    check_edition = "both"
     workers = args.workers if args.workers is not None else 12
     use_browser = args.render if args.render is not None else True
 
+    good_groups: set[Path] = set()
+    bad_groups: set[Path] = set()
+    good_folders = 0
+    bad_folders = 0
+    good_chapters = 0
+    bad_chapters = 0
+    # Each repair entry: (group_dir, series_dir, series_url, broken_chapters, unc_norms)
+    # broken_chapters item: (ch_label, ch_url, ch_images, reason)
+    repair_plan: list[tuple[Path, Path, str | None, list[tuple[str, str, list[str], str]], set[str]]] = []
+
+    print(f"\nScanning {len(selected_series)} folder(s) across {len({s.parent for s in selected_series})} group(s)...")
+
     with _Mode5Browser(args.timeout, use_browser=use_browser) as browser:
-        for idx, (series_dir, series_url) in enumerate(targets, start=1):
-            print(f"\n[{idx}/{len(targets)}] Checking {series_dir.name} ({series_url})")
+        for idx, series_dir in enumerate(selected_series, start=1):
+            group_dir = series_dir.parent
+            series_url = _find_url_for_series_dir(output_root, series_dir, processed_map)
+            print(f"\n[{idx}/{len(selected_series)}] Checking {group_dir.name} / {series_dir.name}")
+
+            # 1. Local PDF damage check
+            damaged_local: list[Path] = []
+            local_pdfs = sorted(
+                (p for p in series_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
+                key=lambda p: p.name.casefold(),
+            )
+            for pdf_file in local_pdfs:
+                pg = _pdf_page_count(pdf_file)
+                if pg is None or pg <= 0:
+                    damaged_local.append(pdf_file)
+
+            if not series_url:
+                if damaged_local:
+                    bad_folders += 1
+                    bad_groups.add(group_dir)
+                    bad_chapters += len(damaged_local)
+                    issues = [(p.stem, "", [], "DAMAGED PDF (no URL saved)") for p in damaged_local]
+                    repair_plan.append((group_dir, series_dir, None, issues, set()))
+                    print(f"  Found {len(damaged_local)} damaged PDF(s), no saved URL.")
+                else:
+                    good_folders += 1
+                    good_groups.add(group_dir)
+                    good_chapters += len(local_pdfs)
+                    print(f"  Local check OK: {len(local_pdfs)} PDF(s) readable (no saved URL for online page count).")
+                continue
+
             try:
                 html, _ = browser.fetch_html(series_url, scroll=False)
             except Exception as error:
+                bad_folders += 1
+                bad_groups.add(group_dir)
+                repair_plan.append((group_dir, series_dir, series_url, [("series", series_url, [], f"SCAN ERROR: {error}")], set()))
                 print(f"  Failed to load series page: {error}")
                 continue
+
             parser = SeriesPageParser(series_url)
             parser.feed(html)
-
             standard_chapters = _collect_paginated_chapters(browser, series_url, parser)
             uncensored_chapters: dict[str, str] = {}
             current_edition = next(
@@ -3327,14 +3396,12 @@ def _run_check_mode(args: argparse.Namespace) -> None:
 
             unc_norms: set[str] = set()
             merged: dict[str, str] = {}
-            if check_edition in {"both", "standard"}:
-                for label, ch_url in standard_chapters.items():
-                    merged[re.sub(r"-uncensored$", "", label, flags=re.IGNORECASE)] = ch_url
-            if check_edition in {"both", "uncensored"}:
-                for label, ch_url in uncensored_chapters.items():
-                    norm = re.sub(r"-uncensored$", "", label, flags=re.IGNORECASE)
-                    merged[norm] = ch_url
-                    unc_norms.add(norm)
+            for label, ch_url in standard_chapters.items():
+                merged[re.sub(r"-uncensored$", "", label, flags=re.IGNORECASE)] = ch_url
+            for label, ch_url in uncensored_chapters.items():
+                norm = re.sub(r"-uncensored$", "", label, flags=re.IGNORECASE)
+                merged[norm] = ch_url
+                unc_norms.add(norm)
             chapters = sorted(merged.items(), key=lambda item: _chapter_sort_key(item[0]))
             if not chapters:
                 chapters = _head_probe_chapters(series_url, args.timeout)
@@ -3344,75 +3411,116 @@ def _run_check_mode(args: argparse.Namespace) -> None:
             )
             excluded_urls = {u for u in (cover_src,) if u} | {u for u, _ in parser.characters}
 
-            broken: list[tuple[str, str, list[str], int | None, int]] = []
-            all_chapters_data: list[tuple[str, str, list[str]]] = []
+            # Fast parallel SSR scan of all chapters
+            chapter_images_map: dict[str, list[str]] = {}
+            with ThreadPoolExecutor(max_workers=min(workers, 12)) as pool:
+                future_map = {
+                    pool.submit(_fast_scan_chapter_images, ch_url, args.timeout, excluded_urls): (ch_label, ch_url)
+                    for ch_label, ch_url in chapters
+                }
+                for future in as_completed(future_map):
+                    ch_label, _ = future_map[future]
+                    res = future.result()
+                    if res is not None:
+                        chapter_images_map[ch_label] = res
+
+            folder_broken: list[tuple[str, str, list[str], str]] = []
+            folder_ok = 0
             for ch_label, ch_url in chapters:
                 is_unc = ch_label in unc_norms
-                ed_tag = "[Uncensored]" if is_unc else "[Standard]"
-                try:
-                    _, ch_images = browser.fetch_html(ch_url, scroll=True)
-                except Exception as error:
-                    print(f"  chapter-{ch_label} {ed_tag}: scan error ({error})")
-                    continue
-                ch_images = [
-                    u for u in ch_images
-                    if u not in excluded_urls and not _looks_like_video(u) and not _is_excluded_asset(u)
-                ]
-                all_chapters_data.append((ch_label, ch_url, ch_images))
+                ch_images = chapter_images_map.get(ch_label)
+                if ch_images is None:
+                    try:
+                        _, raw_imgs = browser.fetch_html(ch_url, scroll=True)
+                        ch_images = [
+                            u for u in raw_imgs
+                            if u not in excluded_urls and not _looks_like_video(u) and not _is_excluded_asset(u)
+                        ]
+                    except Exception as error:
+                        folder_broken.append((ch_label, ch_url, [], f"SCAN ERROR ({error})"))
+                        continue
+
                 existing_pdf = _find_chapter_pdf(series_dir, ch_label)
-                actual = _pdf_page_count(existing_pdf) if existing_pdf else 0
+                actual = _pdf_page_count(existing_pdf) if existing_pdf else None
                 expected = len(ch_images)
                 needs_unc_upgrade = is_unc and existing_pdf is not None and "-uncensored" not in existing_pdf.name.lower()
-                if existing_pdf is None or actual is None or actual < expected or needs_unc_upgrade:
-                    if existing_pdf is None:
-                        status_str = "MISSING"
-                    elif needs_unc_upgrade:
-                        status_str = f"STANDARD ({actual}/{expected}) -> Uncensored available"
-                    else:
-                        status_str = f"INCOMPLETE ({actual}/{expected})"
-                    print(f"  chapter-{ch_label} {ed_tag}: {status_str}")
-                    broken.append((ch_label, ch_url, ch_images, actual, expected))
+
+                if existing_pdf is None:
+                    folder_broken.append((ch_label, ch_url, ch_images, f"MISSING (0/{expected})"))
+                elif actual is None or actual <= 0:
+                    folder_broken.append((ch_label, ch_url, ch_images, f"DAMAGED PDF (expected {expected})"))
+                elif actual < expected:
+                    folder_broken.append((ch_label, ch_url, ch_images, f"INCOMPLETE ({actual}/{expected})"))
+                elif needs_unc_upgrade:
+                    folder_broken.append((ch_label, ch_url, ch_images, f"STANDARD ({actual}/{expected}) -> Uncensored available"))
                 else:
-                    print(f"  chapter-{ch_label} {ed_tag}: OK ({actual}/{expected})")
+                    folder_ok += 1
 
-            to_download: list[tuple[str, str, list[str]]] = []
-            if broken:
-                print(f"\nFound {len(broken)} missing/incomplete chapter(s) in {series_dir.name}.")
-                print("  1) Download & repair missing/incomplete chapter(s)")
-                print("  2) Re-download ALL chapters in this series")
-                print("  3) Skip")
-                act = _prompt_validated(
-                    "Choose an option",
-                    lambda v: (_ for _ in ()).throw(ValueError()) if v not in {"1", "2", "3"} else None,
-                    "Enter 1, 2, or 3.",
-                    "1",
-                )
-                if act == "1":
-                    to_download = [(lbl, u, imgs) for lbl, u, imgs, _, _ in broken]
-                elif act == "2":
-                    to_download = all_chapters_data
+            good_chapters += folder_ok
+            if folder_broken:
+                bad_folders += 1
+                bad_groups.add(group_dir)
+                bad_chapters += len(folder_broken)
+                repair_plan.append((group_dir, series_dir, series_url, folder_broken, unc_norms))
+                print(f"  Result: {folder_ok} healthy, {len(folder_broken)} broken/missing")
             else:
-                print(f"\nAll {len(all_chapters_data)} chapter PDF(s) in {series_dir.name} are complete!")
-                print("  1) Done (keep existing)")
-                print("  2) Re-download ALL chapters again anyway")
-                act = _prompt_validated("Choose an option", _validate_range_content, "Enter 1 or 2.", "1")
-                if act == "2":
-                    to_download = all_chapters_data
+                good_folders += 1
+                good_groups.add(group_dir)
+                print(f"  Result: all {folder_ok} chapter(s) healthy!")
 
-            if not to_download:
+    healthy_only_groups = len(good_groups - bad_groups)
+    print("\n" + "=" * 54)
+    print("CHECK SUMMARY")
+    print("=" * 54)
+    print(f"  Groups:   {healthy_only_groups} good | {len(bad_groups)} bad")
+    print(f"  Folders:  {good_folders} good | {bad_folders} bad")
+    print(f"  Chapters: {good_chapters} good | {bad_chapters} bad")
+
+    if not repair_plan:
+        print("\nAll checked groups, folders, and chapters are healthy!")
+        return
+
+    print("\nIssues found:")
+    for group_dir, series_dir, _, issues, unc_norms in repair_plan:
+        print(f"  Group: {group_dir.name} | Folder: {series_dir.name}")
+        for ch_label, _, _, reason in issues:
+            ed_tag = "[Uncensored]" if ch_label in unc_norms else "[Standard]"
+            print(f"    - chapter-{ch_label} {ed_tag}: {reason}")
+
+    repairable_count = sum(
+        1 for _, _, s_url, issues, _ in repair_plan for _, _, imgs, _ in issues if s_url and imgs
+    )
+    if repairable_count == 0:
+        print("\nNo downloadable repairs available for the listed issues.")
+        return
+
+    print(f"\nRepair ONLY the {repairable_count} broken/missing chapter(s) listed above?")
+    print("  1) Yes, repair broken/missing chapters only")
+    print("  2) No, exit without changes")
+    confirm = _prompt_validated("Choose an option", _validate_range_content, "Enter 1 or 2.", "1")
+    if confirm != "1":
+        print("Skipped repairs. No files were changed.")
+        return
+
+    with _Mode5Browser(args.timeout, use_browser=use_browser) as browser:
+        for group_dir, series_dir, series_url, issues, unc_norms in repair_plan:
+            if not series_url:
                 continue
-
+            downloadable = [(lbl, u, imgs) for lbl, u, imgs, _ in issues if imgs]
+            if not downloadable:
+                continue
+            print(f"\nRepairing {len(downloadable)} chapter(s) in {group_dir.name} / {series_dir.name}...")
             chapter_folders: list[Path] = []
             has_incomplete = False
-            for ch_label, ch_url, ch_images in to_download:
+            for ch_label, ch_url, ch_images in downloadable:
                 is_unc = ch_label in unc_norms
                 _remove_standard_chapter_artifacts(series_dir, ch_label)
                 ch_dir = series_dir / (f"chapter-{ch_label}-uncensored" if is_unc else f"chapter-{ch_label}")
                 jobs = [(img_url, ch_url, ch_dir) for img_url in ch_images]
-                _, _, failed = download_images(jobs, args.timeout, min(workers, 12))
+                _, _, failed = download_images(jobs, args.timeout, min(workers, 12), deduplicate_content=False)
                 if failed > 0:
                     print(f"  Retrying {failed} failed page(s) in chapter-{ch_label}...")
-                    _, _, failed = download_images(jobs, args.timeout * 1.5, min(workers, 4))
+                    _, _, failed = download_images(jobs, args.timeout * 1.5, min(workers, 4), deduplicate_content=False)
                 if failed > 0:
                     print(f"  WARNING: chapter-{ch_label} still missing {failed} page(s); PDF not built.")
                     has_incomplete = True
@@ -3424,7 +3532,7 @@ def _run_check_mode(args: argparse.Namespace) -> None:
             _cleanup_excluded_files(series_dir)
             if not has_incomplete:
                 _append_processed_url(output_root, series_url, series_dir)
-                print(f"  Finished checking/repairing: {series_dir}")
+                print(f"  Repaired: {series_dir}")
 
 
 def build_parser() -> argparse.ArgumentParser:
