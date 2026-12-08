@@ -20,6 +20,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, unquote, urldefrag, urlencode, urljoin, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
+_PROGRAM_DIR = Path(__file__).resolve().parent / "Program"
+sys.pycache_prefix = str(_PROGRAM_DIR)
+_LEGACY_PYCACHE = Path(__file__).resolve().parent / "__pycache__"
+if _LEGACY_PYCACHE.is_dir():
+    shutil.rmtree(_LEGACY_PYCACHE, ignore_errors=True)
+
 USER_AGENT = "ImageScraperCLI/1.0 (+https://www.python.org/)"
 IMAGE_EXTENSIONS = {
     ".avif", ".bmp", ".gif", ".ico", ".jpeg", ".jpg", ".png", ".svg",
@@ -1221,8 +1227,8 @@ def _validate_worker_count(value: str) -> None:
 
 
 def _validate_url_mode(value: str) -> None:
-    if value not in {"0", "1", "2", "3", "4", "5", "6", "7", "8"}:
-        raise ValueError("Choose 0, 1, 2, 3, 4, 5, 6, 7, or 8")
+    if value not in {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"}:
+        raise ValueError("Choose 0, 1, 2, 3, 4, 5, 6, 7, 8, or 9")
 
 
 def _validate_range_content(value: str) -> None:
@@ -1371,11 +1377,91 @@ def _rewrite_processed_paths(old_root: Path, new_root: Path) -> None:
     processed_file.write_text("\n".join(updated_lines) + ("\n" if updated_lines else ""), encoding="utf-8")
 
 
+def _ensure_output_scrapping_path(path: Path) -> Path:
+    resolved = path.expanduser().resolve()
+    if resolved.name.casefold() != "output-scrapping":
+        resolved = resolved / "Output-Scrapping"
+    return resolved
+
+
+def _check_output_scrapping_on_startup() -> str:
+    root = _get_default_output_root().expanduser()
+    if not root.is_dir():
+        return f"Output-Scrapping: {root} (not created yet)"
+    deduped = _dedupe_uncensored_vs_standard_pdfs(root)
+    cleaned = _cleanup_excluded_files(root)
+    has_content = any(root.iterdir())
+    notes: list[str] = []
+    if has_content:
+        notes.append("content found")
+    else:
+        notes.append("empty")
+    if deduped:
+        notes.append(f"removed {deduped} superseded standard PDF(s)")
+    if cleaned:
+        notes.append(f"removed {cleaned} excluded file(s)")
+    return f"Output-Scrapping: {root} ({'; '.join(notes)})"
+
+
+def _run_create_compiler_mode() -> None:
+    import py_compile
+    import subprocess
+
+    script_path = Path(__file__).resolve()
+    program_dir = script_path.parent / "Program"
+    program_dir.mkdir(parents=True, exist_ok=True)
+    legacy_pycache = script_path.parent / "__pycache__"
+    if legacy_pycache.is_dir():
+        shutil.rmtree(legacy_pycache, ignore_errors=True)
+
+    _refresh_interactive_screen("Mode: Create Compiler", f"Target folder: {program_dir}")
+    print("Compiler options (output inside Program/):")
+    print("  1) Compile Python bytecode -> Program/SCRAP_MANHWA.pyc")
+    print("  2) Build standalone executable -> Program/SCRAP_MANHWA.exe (PyInstaller)")
+    print("  3) Back")
+    choice = _prompt_validated(
+        "Choose an option",
+        lambda v: (_ for _ in ()).throw(ValueError()) if v not in {"1", "2", "3"} else None,
+        "Enter 1, 2, or 3.",
+        "1",
+    )
+    if choice == "3":
+        return
+    if choice == "1":
+        target_pyc = program_dir / "SCRAP_MANHWA.pyc"
+        py_compile.compile(str(script_path), cfile=str(target_pyc), doraise=True)
+        print(f"\nCreated compiled bytecode: {target_pyc}")
+        return
+
+    print("\nBuilding standalone executable with PyInstaller...")
+    cmd = [
+        sys.executable, "-m", "PyInstaller",
+        "--onefile",
+        "--name", "SCRAP_MANHWA",
+        "--distpath", str(program_dir),
+        "--workpath", str(program_dir / "build"),
+        "--specpath", str(program_dir),
+        str(script_path),
+    ]
+    result = subprocess.run(cmd, check=False)
+    if result.returncode == 0:
+        print(f"\nCreated standalone executable in: {program_dir / 'SCRAP_MANHWA.exe'}")
+    else:
+        print(
+            "\nPyInstaller build failed or PyInstaller is not installed. "
+            "Install it with: python -m pip install pyinstaller"
+        )
+        print("Falling back to bytecode compilation...")
+        target_pyc = program_dir / "SCRAP_MANHWA.pyc"
+        py_compile.compile(str(script_path), cfile=str(target_pyc), doraise=True)
+        print(f"Created compiled bytecode: {target_pyc}")
+
+
 def _run_settings_mode() -> None:
     while True:
         current = _get_default_output_root()
-        _refresh_interactive_screen("Mode: Settings", f"Current default Output-Scrapping: {current}")
-        print("Settings options:")
+        _refresh_interactive_screen("Mode: Settings (Output-Scrapping only)", f"Current Output-Scrapping: {current}")
+        print("Settings options (applies only to Output-Scrapping or inside it):")
         print("  1) Change default Output-Scrapping folder")
         print("  2) Move Output-Scrapping folder to another location")
         print("  3) Copy Output-Scrapping folder to another location")
@@ -1390,38 +1476,39 @@ def _run_settings_mode() -> None:
             return
         if choice == "1":
             new_path_str = _prompt_output_location(str(current))
-            new_path = Path(new_path_str).expanduser().resolve()
+            new_path = _ensure_output_scrapping_path(Path(new_path_str))
+            new_path.mkdir(parents=True, exist_ok=True)
             _save_default_output_root(new_path)
             print(f"Default Output-Scrapping folder updated to: {new_path}")
         elif choice in {"2", "3"}:
             src = current.expanduser().resolve()
-            if not src.exists():
-                print(f"Source folder does not exist yet: {src}")
+            if not src.exists() or src.name.casefold() != "output-scrapping":
+                print(f"Source Output-Scrapping folder not found: {src}")
                 continue
             action = "Move" if choice == "2" else "Copy"
-            print(f"\nSelect destination parent or target folder for {action}:")
+            print(f"\nSelect destination parent (or Output-Scrapping folder) for {action}:")
             dest_str = _prompt_output_location(str(src))
-            dest = Path(dest_str).expanduser().resolve()
+            dest = _ensure_output_scrapping_path(Path(dest_str))
             if os.path.normcase(str(dest)) == os.path.normcase(str(src)):
-                print("Destination is the same as the current folder.")
+                print("Destination is the same as the current Output-Scrapping folder.")
                 continue
             try:
                 if dest.is_relative_to(src):
-                    print("Destination cannot be inside the source folder.")
+                    print("Destination cannot be inside the source Output-Scrapping folder.")
                     continue
             except AttributeError:
                 pass
             try:
-                print(f"{action}ing files from {src} to {dest}...")
+                print(f"{action}ing Output-Scrapping from {src} to {dest}...")
                 shutil.copytree(src, dest, dirs_exist_ok=True)
                 _rewrite_processed_paths(src, dest)
                 if choice == "2":
                     shutil.rmtree(src)
                     _save_default_output_root(dest)
-                    print(f"Moved successfully and updated default folder to: {dest}")
+                    print(f"Moved Output-Scrapping and updated default to: {dest}")
                 else:
-                    print(f"Copied successfully to: {dest}")
-                    print("Set copied folder as the new default?\n  1) Yes\n  2) No")
+                    print(f"Copied Output-Scrapping to: {dest}")
+                    print("Set copied Output-Scrapping as the new default?\n  1) Yes\n  2) No")
                     sw = _prompt_validated("Choose an option", _validate_range_content, "Enter 1 or 2.", "2")
                     if sw == "1":
                         _save_default_output_root(dest)
@@ -1474,7 +1561,8 @@ def _resolve_inputs(
     if args.url:
         raw_urls = args.url
     else:
-        _refresh_interactive_screen(f"Default Output: {_get_default_output_root()}")
+        startup_status = _check_output_scrapping_on_startup()
+        _refresh_interactive_screen(startup_status)
         print("URL modes:")
         print("  1) One URL")
         print("  2) Multiple URLs")
@@ -1484,11 +1572,12 @@ def _resolve_inputs(
         print("  6) URL List IMAGES")
         print("  7) Check & repair PDFs")
         print("  8) Settings")
+        print("  9) Create compiler (Program/SCRAP_MANHWA)")
         print("  0) Exit")
         mode = _prompt_validated(
             "Choose URL mode",
             _validate_url_mode,
-            "Enter 0, 1, 2, 3, 4, 5, 6, 7, or 8.",
+            "Enter 0, 1, 2, 3, 4, 5, 6, 7, 8, or 9.",
             "1",
         )
         if mode == "0":
@@ -1504,6 +1593,9 @@ def _resolve_inputs(
             return None
         if mode == "8":
             _run_settings_mode()
+            return None
+        if mode == "9":
+            _run_create_compiler_mode()
             return None
         if mode == "1":
             raw_urls = [_prompt_validated(
@@ -1803,6 +1895,7 @@ class SeriesPageParser(HTMLParser):
         self.characters: list[tuple[str, str]] = []
         self.chapters: dict[str, str] = {}
         self.edition_urls: dict[str, str] = {}
+        self.chapter_page_urls: list[str] = []
         self._stack: list[tuple[str, set[str]]] = []
         self._active: dict[str, int] = {
             "ignored": 0,
@@ -1911,10 +2004,17 @@ class SeriesPageParser(HTMLParser):
             abs_href = urldefrag(urljoin(self.page_url, values["href"].strip()))[0]
             parsed_href = urlparse(abs_href)
             if parsed_href.netloc == urlparse(self.page_url).netloc:
-                edition = next(
-                    (val.lower() for key, val in parse_qsl(parsed_href.query) if key.lower() == "edition"),
-                    "",
-                )
+                query_params = dict((k.lower(), v.lower()) for k, v in parse_qsl(parsed_href.query))
+                edition = query_params.get("edition", "")
+                page_num = query_params.get("page", "")
+                if (
+                    page_num.isdigit()
+                    and parsed_href.path.rstrip("/") == urlparse(self.page_url).path.rstrip("/")
+                    and not self.CHAPTER_HREF_RE.search(parsed_href.path)
+                ):
+                    if abs_href not in self.chapter_page_urls:
+                        self.chapter_page_urls.append(abs_href)
+                    return
                 if edition in {"standard", "uncensored"} and not self.CHAPTER_HREF_RE.search(parsed_href.path):
                     self.edition_urls.setdefault(edition, abs_href)
                     return
@@ -1958,6 +2058,34 @@ class SeriesPageParser(HTMLParser):
             self.synopsis_parts.append(text)
         elif self._active["char_h3"] > 0:
             self._current_char_name_parts.append(text)
+
+
+def _collect_paginated_chapters(
+    browser: "_Mode5Browser",
+    start_url: str,
+    initial_parser: SeriesPageParser,
+) -> dict[str, str]:
+    """Collect chapters across ?page=2, ?page=3, ... pagination links on a series page."""
+    chapters = dict(initial_parser.chapters)
+    visited: set[str] = {start_url}
+    queue: list[str] = list(initial_parser.chapter_page_urls)
+    while queue:
+        next_url = queue.pop(0)
+        if next_url in visited:
+            continue
+        visited.add(next_url)
+        try:
+            next_html, _ = browser.fetch_html(next_url, scroll=False)
+        except Exception:
+            continue
+        next_parser = SeriesPageParser(next_url)
+        next_parser.feed(next_html)
+        for label, ch_url in next_parser.chapters.items():
+            chapters.setdefault(label, ch_url)
+        for page_url in next_parser.chapter_page_urls:
+            if page_url not in visited and page_url not in queue:
+                queue.append(page_url)
+    return chapters
 
 
 def _head_url_exists(url: str, timeout: float) -> bool:
@@ -2854,7 +2982,7 @@ def _run_update_file_mode(args: argparse.Namespace, list_kind: str = "manhwa") -
 
             # 4. Chapter discovery based on chosen edition mode
             edition_mode = cfg.get("edition", "both")
-            standard_chapters = dict(parser.chapters)
+            standard_chapters = _collect_paginated_chapters(browser, series_url, parser)
             uncensored_chapters: dict[str, str] = {}
             current_edition = next(
                 (val.lower() for key, val in parse_qsl(urlparse(series_url).query) if key.lower() == "edition"),
@@ -2869,7 +2997,7 @@ def _run_update_file_mode(args: argparse.Namespace, list_kind: str = "manhwa") -
                         std_html, _ = browser.fetch_html(std_url, scroll=False)
                         std_parser = SeriesPageParser(std_url)
                         std_parser.feed(std_html)
-                        standard_chapters = dict(std_parser.chapters)
+                        standard_chapters = _collect_paginated_chapters(browser, std_url, std_parser)
                     except Exception as error:
                         print(f"  Could not load standard edition continuation: {error}")
             elif edition_mode in {"both", "uncensored"} and parser.edition_urls.get("uncensored"):
@@ -2878,7 +3006,7 @@ def _run_update_file_mode(args: argparse.Namespace, list_kind: str = "manhwa") -
                     unc_html, _ = browser.fetch_html(unc_url, scroll=False)
                     unc_parser = SeriesPageParser(unc_url)
                     unc_parser.feed(unc_html)
-                    uncensored_chapters = dict(unc_parser.chapters)
+                    uncensored_chapters = _collect_paginated_chapters(browser, unc_url, unc_parser)
                 except Exception as error:
                     print(f"  Could not load uncensored edition: {error}")
 
@@ -3120,7 +3248,7 @@ def _run_check_mode(args: argparse.Namespace) -> None:
             parser = SeriesPageParser(series_url)
             parser.feed(html)
 
-            standard_chapters = dict(parser.chapters)
+            standard_chapters = _collect_paginated_chapters(browser, series_url, parser)
             uncensored_chapters: dict[str, str] = {}
             current_edition = next(
                 (val.lower() for key, val in parse_qsl(urlparse(series_url).query) if key.lower() == "edition"),
@@ -3134,7 +3262,7 @@ def _run_check_mode(args: argparse.Namespace) -> None:
                         std_html, _ = browser.fetch_html(parser.edition_urls["standard"], scroll=False)
                         std_parser = SeriesPageParser(parser.edition_urls["standard"])
                         std_parser.feed(std_html)
-                        standard_chapters = dict(std_parser.chapters)
+                        standard_chapters = _collect_paginated_chapters(browser, parser.edition_urls["standard"], std_parser)
                     except Exception:
                         pass
             elif parser.edition_urls.get("uncensored"):
@@ -3142,7 +3270,7 @@ def _run_check_mode(args: argparse.Namespace) -> None:
                     unc_html, _ = browser.fetch_html(parser.edition_urls["uncensored"], scroll=False)
                     unc_parser = SeriesPageParser(parser.edition_urls["uncensored"])
                     unc_parser.feed(unc_html)
-                    uncensored_chapters = dict(unc_parser.chapters)
+                    uncensored_chapters = _collect_paginated_chapters(browser, parser.edition_urls["uncensored"], unc_parser)
                 except Exception:
                     pass
 
